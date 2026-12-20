@@ -1528,18 +1528,18 @@ func _dibujar_casa(centro: Vector2, lx: float, ly: float) -> void:
 	draw_set_transform(base, 0.0, Vector2(1.0, 0.45))
 	draw_circle(Vector2.ZERO, lx * 0.45, Color(0, 0, 0, 0.25))
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-	# Choza de respaldo a escala de casa (~2.3 lx con el tejado).
-	var pared := Rect2(base + Vector2(-lx * 0.42, -lx * 1.3), Vector2(lx * 0.84, lx * 1.3))
+	# Choza de respaldo a escala de casa de una planta (~3.4 lx con el tejado).
+	var pared := Rect2(base + Vector2(-lx * 0.42, -lx * 1.9), Vector2(lx * 0.84, lx * 1.9))
 	draw_rect(pared, Color(0.78, 0.62, 0.42))
 	draw_rect(pared, Color(0.35, 0.26, 0.18), false, 2.0)
 	var tejado := PackedVector2Array([
-		base + Vector2(-lx * 0.55, -lx * 1.25),
-		base + Vector2(0, -lx * 2.3),
-		base + Vector2(lx * 0.55, -lx * 1.25),
+		base + Vector2(-lx * 0.55, -lx * 1.85),
+		base + Vector2(0, -lx * 3.4),
+		base + Vector2(lx * 0.55, -lx * 1.85),
 	])
 	draw_colored_polygon(tejado, Color(0.62, 0.24, 0.2))
 	draw_polyline(_cerrar(tejado), Color(0.4, 0.15, 0.12), 1.5)
-	var puerta := Rect2(base + Vector2(-lx * 0.16, -lx * 0.95), Vector2(lx * 0.32, lx * 0.95))
+	var puerta := Rect2(base + Vector2(-lx * 0.235, -lx * 1.85), Vector2(lx * 0.47, lx * 1.85))
 	draw_rect(puerta, Color(0.3, 0.2, 0.14))
 
 
@@ -1565,11 +1565,12 @@ const PALETA_TEJADOS := [
 # Piedra de los detalles (marcos de ventana, escalones, macetas): se aclara u
 # oscurece por edificio para no cantar contra el muro.
 const COLOR_MADERA_PUERTA := Color(0.4, 0.26, 0.16)
-# Altura de una planta en lx (objetivo medido: alero cada 1.6-2.0 lx) y zócalo
-# de piedra con el que arranca el muro. Una planta de 1.8 + zócalo deja la
-# puerta de ~2 lx dentro del muro de la planta baja.
+# Todos los edificios tienen UNA sola planta. El muro mide 2.0 lx (zócalo de
+# piedra de 0.2 + planta de 1.8) y el tejado 1.4-1.8 lx: 3.4-3.8 lx de altura
+# total, el objetivo de una casa de una planta (proporciones-astrub.md). La
+# puerta de 1.95 lx cabe justo bajo el alero.
 const ALTURA_PLANTA := 1.8
-const ZOCALO_MURO := 0.3
+const ZOCALO_MURO := 0.2
 
 
 ## Agrupa las celdas "Casa" contiguas (flood-fill en 4 direcciones) y
@@ -1612,15 +1613,11 @@ func _asegurar_edificios() -> void:
 			var semilla := _hash_celda(minimo)
 			var ancho_x := maximo.x - minimo.x + 1
 			var ancho_y := maximo.y - minimo.y + 1
-			var mayor := maxi(ancho_x, ancho_y)
 			var menor := mini(ancho_x, ancho_y)
-			# Plantas según la huella (proporciones-astrub.md): 1 en chozas de
-			# hasta 3 celdas, 2 en casas de 3x3 y 3 en las grandes. Con el
-			# tejado, la altura total queda en ~3.6 (1 planta), ~5.4 (2) y
-			# ~7.2 lx (3), dentro de los objetivos 3.0-3.8 / 4.6-5.8 / 6.2-7.8.
+			# Todos los edificios tienen UNA sola planta, sea cual sea su
+			# huella: el muro de 2.0 lx + el tejado de 1.4-1.8 lx dan una
+			# altura total de 3.4-3.8 lx (objetivo 3.2-3.8 de una planta).
 			var plantas := 1
-			if grupo.size() > 3:
-				plantas = 2 if mayor <= 3 else 3
 			var conjunto := {}
 			for c in grupo:
 				conjunto[c] = true
@@ -1654,8 +1651,9 @@ func _asegurar_edificios() -> void:
 				"semilla": semilla,
 				"plantas": plantas,
 				# Alturas en múltiplos de lx; se multiplican al dibujar.
-				# Muro = zócalo + plantas × 1.8 lx (una planta cabe la puerta de
-				# ~2 lx) y tejado de 1.4-1.8 lx, más pesado en huellas grandes.
+				# Muro = zócalo + una planta × 1.8 lx = 2.0 lx (la puerta de
+				# 1.95 lx cabe bajo el alero) y tejado de 1.4-1.8 lx, más
+				# pesado en huellas grandes.
 				"muro": ZOCALO_MURO + plantas * ALTURA_PLANTA,
 				"tejado": clampf(1.1 + 0.18 * float(menor), 1.4, 1.8),
 				"cumbrera_x": ancho_x >= ancho_y,
@@ -2019,9 +2017,9 @@ func _dibujar_cara_edificio(
 	for planta in plantas:
 		var z0 := lx * (0.35 + float(planta) * ALTURA_PLANTA)
 		if planta == 0 and es_puerta:
-			# Puerta de casi toda la arista; sin ventana encima para no
-			# solaparse con el dintel.
-			var alto_puerta: float = minf(2.1, float(ed["muro"]) - 0.2) * lx
+			# Puerta de casi toda la arista (0.47 lx de ancho × 1.95 de alto);
+			# sin ventana encima para no solaparse con el dintel.
+			var alto_puerta: float = minf(2.1, float(ed["muro"]) - 0.05) * lx
 			_detalle_fachada(
 				a_pie, b_pie, 0.08, 0.92, 0.0, alto_puerta,
 				COLOR_MADERA_PUERTA * Color(1, 1, 1, alfa), true, lx * 0.02, semilla
@@ -2042,7 +2040,7 @@ func _dibujar_cara_edificio(
 				)
 			continue
 		_detalle_fachada(
-			a_pie, b_pie, 0.27, 0.73, z0, z0 + lx * 0.6,
+			a_pie, b_pie, 0.22, 0.78, z0, z0 + lx * 0.65,
 			Color(0.2, 0.24, 0.3, alfa), false, lx * 0.02, semilla + planta * 131
 		)
 		if planta == 0 and semilla % 4 == 0:
