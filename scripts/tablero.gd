@@ -20,6 +20,12 @@ extends Control
 ##    con zona muerta en pantalla, adelanto de marcha, recorte en los bordes
 ##    del mapa y un minimapa ortogonal en la esquina superior derecha. Es la de
 ##    exploración.
+##
+## El terreno se cachea por SECTORES (chunks de CHUNK x CHUNK celdas, cada uno
+## en su propio SubViewport): se generan los visibles, se precarga el anillo
+## vecino y se libera lo que queda a más de dos anillos, repartido entre varios
+## fotogramas. Mientras un sector no está listo, sus celdas se dibujan con el
+## método vectorial directo: nunca hay huecos ni parpadeos.
 
 signal celda_clicada(celda: Vector2i)
 signal celda_clicada_derecha(celda: Vector2i)
@@ -59,8 +65,31 @@ const CAMARA_ADELANTO := 1.5
 const CAMARA_RIGIDEZ := 9.0
 # El adelanto entra y sale algo más despacio que el seguimiento.
 const CAMARA_RIGIDEZ_ADELANTO := 6.0
-# Tiempo sin tocar la rueda antes de rehacer el caché del suelo (segundos).
+# Tiempo sin tocar la rueda antes de regenerar los sectores tras el zoom.
 const ZOOM_ESPERA := 0.15
+
+# --- Streaming del suelo por sectores (chunks) ---
+# Lado del sector en celdas. El mapa (81x61) queda en 6x4 sectores con 16 y la
+# caja visible (con 18 celdas de ancho son ~3x ese número por eje, ~54) toca
+# 3-5 sectores por eje. 16 se elige frente a 24: cada sector es de 256 celdas,
+# así el primer sector visible aparece antes, el presupuesto de 4 ms alcanza
+# para 1-2 por frame (con 24 serían 576 celdas y casi siempre solo uno) y al
+# ajustar el zoom se invalidan texturas más pequeñas. Con 24 habría menos draw
+# calls, pero el coste por sector crece más deprisa que el ahorro. Fácil de
+# cambiar: todo el streaming deriva de esta constante.
+const CHUNK := 16
+# Anillos de sectores vecinos que se generan por adelantado.
+const CHUNK_PRECARGA := 1
+# Anillos que se conservan antes de liberar un sector (histéresis: evita
+# regenerar al ir y volver por una frontera).
+const CHUNK_MANTENER := 2
+# Tope de sectores en memoria: acota la VRAM cuando se explora mucho.
+const CHUNK_MAX := 40
+# Presupuesto de generación por frame: como mucho dos sectores y ~4 ms.
+const CHUNKS_POR_FRAME := 2
+const PRESUPUESTO_CACHE_MS := 4.0
+# Margen alrededor del sector (en lx) para no recortar la decoración del borde.
+const CHUNK_MARGEN := 0.5
 
 # --- Hierba animada sobre el caché ---
 # El suelo estático se cachea, así que el viento se repinta solo alrededor del
@@ -181,17 +210,37 @@ var _obst_por_banda: Dictionary = {}
 # Cubos por diagonal reutilizados entre redibujados (se vacían, no se recrean).
 var _cubos: Array = []
 
-# --- Caché del suelo estático -------------------------------------------
-# El terreno se dibuja una vez en un SubViewport y luego se pinta como una
-# única textura cada frame. Se regenera solo si cambia el zoom.
+# --- Streaming del suelo por sectores (chunks) --------------------------
+# El mundo se divide en sectores de CHUNK x CHUNK celdas y cada uno se
+# rasteriza en su PROPIO SubViewport: nunca hay una textura del mapa entero.
+# `zoom_forzado` > 0 marca las instancias hijas que solo rasterizan un sector.
 var zoom_forzado := 0.0
-# Segundos que quedan antes de rehacer el caché tras la última muesca de zoom.
+# Segundos que quedan antes de regenerar los sectores tras la última muesca.
 var _zoom_pendiente := 0.0
 var mostrar_rejilla := true
 var mostrar_minimapa := true
-var _cache: SubViewport
-var _cache_lx := 0.0
-var _cache_listo := false
+# Sector -> { "vp": SubViewport listo (o null), "lx": ancho de celda con el que
+# se rasterizó, "vp_pendiente"/"lx_pendiente"/"espera": regeneración en curso }.
+var _chunks: Dictionary = {}
+# Sectores cuya textura se está rasterizando: no se piden dos veces.
+var _en_proceso: Dictionary = {}
+# Sectores visibles ahora mismo y sectores que se quieren tener (visibles +
+# anillo de precarga). Alimentan la cola y las estadísticas.
+var _chunks_visibles: Dictionary = {}
+var _chunks_deseados: Dictionary = {}
+# Centro de la vista en coordenadas de sector: prioriza la cola de generación.
+var _orden_centro := Vector2i.ZERO
+# Tiempo (ms) dedicado a generar sectores en el último frame: mide la
+# preparación en script de los SubViewport; su rasterización ocurre en el
+# render y queda acotada por el presupuesto de 1-2 sectores por frame.
+var _cache_ms := 0.0
+# Duración del último frame (ms) y objetos del mapa dibujados, para estadisticas().
+var _frame_ms := 0.0
+var _objetos_visibles := 0
+# Modo caché por sector: si no está vacío, esta instancia solo dibuja estas
+# celdas y sitúa su esquina proyectada en (0,0) del Control. Lo usa el padre
+# para rasterizar cada sector en su SubViewport.
+var recorte := Rect2i()
 # Ruta del spritesheet idle del personaje elegido (la fija principal.gd).
 var ruta_jugador := RUTA_JUGADOR
 
@@ -226,7 +275,10 @@ var _espera_enemigos: Dictionary = {}
 
 
 func _ready() -> void:
-	custom_minimum_size = Vector2(560, 560)
+	# Las instancias del caché por sector se dimensionan a medida: no imponen
+	# el mínimo del tablero de juego.
+	if zoom_forzado <= 0.0:
+		custom_minimum_size = Vector2(560, 560)
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	# Filtro nearest para que el pixel art se vea nítido al escalar.
 	texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
@@ -258,17 +310,21 @@ func _cargar(ruta: String) -> Texture2D:
 
 func _process(delta: float) -> void:
 	_tiempo += delta
+	_frame_ms = delta * 1000.0
 	_actualizar_animaciones(delta)
 	# La cámara se actualiza cada frame (el suavizado depende de delta); el
 	# redibujo puede ir a menos fps cuando no hay movimiento.
 	if seguir_jugador and zoom_forzado <= 0.0:
 		_actualizar_camara(delta)
-	# Tras la última muesca de zoom se da un respiro antes de rehacer el caché.
+	# Tras la última muesca de zoom se da un respiro antes de regenerar.
 	if _zoom_pendiente > 0.0:
 		_zoom_pendiente -= delta
 		if _zoom_pendiente <= 0.0:
 			_zoom_pendiente = 0.0
 			queue_redraw()
+	# Streaming del suelo: decide sectores a cargar/precargar/liberar y genera
+	# como mucho el presupuesto del frame.
+	_actualizar_chunks()
 	# Al caminar hace falta máxima fluidez; quieto basta con ~30 fps para
 	# la hierba mecida y los monstruos errantes.
 	if caminando:
@@ -433,6 +489,12 @@ func _origen() -> Vector2:
 	var ly := _lado_y(lx)
 	if lx <= 0.0:
 		return size * 0.5
+	if recorte.size.x > 0:
+		# Instancia de caché: la esquina noroeste proyectada del sector va al
+		# origen, con margen para la decoración que sobresale del rombo.
+		var esquina := _proyectar(float(recorte.position.x), float(recorte.end.y), lx, ly, Vector2.ZERO)
+		var margen := CHUNK_MARGEN * lx
+		return -esquina + Vector2(margen, margen)
 	var w := float(Mapas.ANCHO)
 	var h := float(Mapas.ALTO)
 	# Caja envolvente del mapa proyectado: [min_x, max_x] x [0, max_y].
@@ -603,37 +665,26 @@ func _draw() -> void:
 		return
 	var origen := _origen()
 	var vista := _rango_visible(lx, ly, origen)
+	if recorte.size.x > 0:
+		# Instancia de caché: solo el sector asignado.
+		vista = vista.intersection(recorte)
 	# Objetos y personajes agrupados por profundidad (x + y) para intercalarlos
 	# con el suelo en el mismo recorrido.
 	var entidades := _cubos_entidades(lx, ly, origen, vista)
-	var d0 := vista.position.x + vista.position.y
-	var d1 := (vista.end.x - 1) + (vista.end.y - 1)
 
-	_preparar_cache(lx)
-	if _cache_listo and _cache:
-		# Suelo estático cacheado: un solo comando para todo el mapa. La textura
-		# se estira a la caja del mapa en el zoom actual (la proyección es
-		# lineal), así queda alineada aunque el caché sea de un lx cuantizado.
-		draw_texture_rect(_cache.get_texture(), _rect_cache(lx, origen), false)
-		# El caché no puede mecerse: encima se repinta el viento cerca del jugador.
-		_dibujar_hierba_animada(lx, ly, origen)
-		_dibujar_resaltados_visibles(lx, ly, origen)
+	# Suelo: primero los sectores ya rasterizados (una textura por sector) y
+	# después el dibujo vectorial de los que aún no tienen caché, para que no
+	# haya huecos ni parpadeos mientras llega la generación diferida.
+	_dibujar_chunks(lx, ly, origen)
+	_dibujar_suelo_pendiente(lx, ly, origen, vista)
+	# El caché no puede mecerse: encima se repinta el viento cerca del jugador.
+	_dibujar_hierba_animada(lx, ly, origen)
+	# Los resaltados cambian con el ratón: nunca forman parte del caché.
+	_dibujar_resaltados_visibles(lx, ly, origen)
 
 	# Recorrido por diagonales: todo lo que tiene x + y = d se dibuja antes que
 	# lo que tiene x + y = d + 1, así lo cercano tapa a lo lejano.
 	for d in range(entidades.size()):
-		if not _cache_listo and d >= d0 and d <= d1:
-			var x0 := maxi(vista.position.x, d - (vista.end.y - 1))
-			var x1 := mini(vista.end.x - 1, d - vista.position.y)
-			for x in range(x0, x1 + 1):
-				var c := Vector2i(x, d - x)
-				if not _rombo_visible(c, lx, ly, origen):
-					continue
-				_dibujar_suelo(c, lx, ly, origen)
-				_dibujar_decoracion(c, lx, ly, origen)
-				_dibujar_resaltados(c, lx, ly, origen)
-				if not seguir_jugador:
-					draw_polyline(_rombo_cerrado(c, lx, ly, origen), COLOR_REJILLA, 1.0)
 		var lista = entidades[d]
 		if lista == null:
 			continue
@@ -659,7 +710,12 @@ func _cubos_entidades(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> A
 		if anterior != null:
 			(anterior as Array).clear()
 	var cubos := _cubos
+	if zoom_forzado > 0.0:
+		# Instancia del caché visual: solo rasteriza el suelo de su sector.
+		_objetos_visibles = 0
+		return cubos
 	var margen := vista.grow(1)
+	var objetos := 0
 	# Huellas de edificios: estáticas, se calculan una vez (el caché no las usa).
 	if zoom_forzado <= 0.0:
 		_asegurar_edificios()
@@ -683,6 +739,7 @@ func _cubos_entidades(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> A
 			if not _rombo_visible(c, lx, ly, origen):
 				continue
 			_agregar_datos(cubos, datos)
+			objetos += 1
 
 	# Jugador (posición continua si hay visuales). Margen amplio: el sprite es
 	# más alto que una celda y no debe aparecer cortado en el borde de la vista.
@@ -738,6 +795,8 @@ func _cubos_entidades(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> A
 				var entidad: Dictionary = datos["entidad"]
 				entidad["alfa"] = alfa
 				_agregar_datos(cubos, entidad)
+				objetos += 1
+	_objetos_visibles = objetos
 	return cubos
 
 
@@ -1981,70 +2040,346 @@ func _textura_npc(ruta: String) -> Texture2D:
 
 
 # =====================================================================
-# Caché del suelo
+# Streaming del suelo por sectores (chunks)
 # =====================================================================
 
-## Prepara (o rehace) el cache del suelo para el zoom actual. La instancia hija
-## que dibuja el cache tiene zoom_forzado, así que nunca genera otro cache.
-func _preparar_cache(lx: float) -> void:
+## Prepara los sectores visibles y el anillo de precarga, libera los que
+## quedaron lejos y genera como mucho el presupuesto del frame. Se llama cada
+## frame desde _process; las instancias del caché (zoom_forzado > 0) no hacen
+## streaming, solo rasterizan su sector.
+func _actualizar_chunks() -> void:
+	_cache_ms = 0.0
 	if zoom_forzado > 0.0:
 		return
-	# Mientras la rueda se sigue moviendo se conserva el caché anterior (se
-	# dibuja estirado y alineado): reconstruirlo en cada muesca sería carísimo.
-	if _zoom_pendiente > 0.0:
+	# 1) Sectores en proceso: su SubViewport ya se rasterizó tras dos frames.
+	for clave in _en_proceso.keys():
+		var dato = _chunks.get(clave)
+		if dato == null:
+			_en_proceso.erase(clave)
+			continue
+		dato["espera"] = int(dato.get("espera", 0)) + 1
+		if int(dato["espera"]) >= 2:
+			_rematar_chunk(clave)
+	var lx := _lado()
+	var ly := _lado_y(lx)
+	if lx <= 0.0 or size.x <= 0.0 or size.y <= 0.0:
 		return
-	lx = _lx_cache(lx)
-	if _cache != null and absf(_cache_lx - lx) < 0.01:
+	var origen := _origen()
+	var visibles := _chunks_de_vista(lx, ly, origen)
+	_chunks_visibles = visibles
+	_orden_centro = _chunk_camara()
+	# 2) Histéresis: se conserva la vista y dos anillos; lo demás se libera.
+	var conservar := _expandir_chunks(visibles, CHUNK_MANTENER)
+	for clave in _chunks.keys():
+		if not conservar.has(clave):
+			_liberar_chunk(clave)
+	_limitar_chunks(visibles)
+	# 3) Cola: primero los visibles (de dentro afuera), luego el anillo. Los
+	# sectores ya generados solo se regeneran si el zoom se asentó y cambió su
+	# lx cuantizado: al mover la rueda se conserva lo que ya había.
+	var objetivo := _lx_cache(lx)
+	var regenerar := _zoom_pendiente <= 0.0
+	var cola: Array = []
+	for clave in visibles:
+		if _necesita_chunk(clave, objetivo, regenerar):
+			cola.append(clave)
+	cola.sort_custom(_orden_chunks)
+	var precarga := _expandir_chunks(visibles, CHUNK_PRECARGA)
+	_chunks_deseados = precarga
+	for clave in precarga:
+		if visibles.has(clave):
+			continue
+		if _necesita_chunk(clave, objetivo, regenerar):
+			cola.append(clave)
+	# 4) Generación diferida con presupuesto: nunca se crean todos a la vez.
+	if cola.is_empty():
 		return
-	_cache_listo = false
-	if _cache:
-		_cache.queue_free()
-		_cache = null
-	var ancho := int(ceil((Mapas.ANCHO + Mapas.ALTO) * lx * 0.5))
-	var alto := int(ceil((Mapas.ANCHO + Mapas.ALTO) * lx * 0.25))
-	if ancho <= 0 or alto <= 0:
+	var inicio := Time.get_ticks_usec()
+	var hechos := 0
+	for clave in cola:
+		if hechos >= CHUNKS_POR_FRAME:
+			break
+		if hechos > 0 and _ms_desde(inicio) >= PRESUPUESTO_CACHE_MS:
+			break
+		_crear_chunk(clave, lx)
+		hechos += 1
+	_cache_ms = _ms_desde(inicio)
+	# Quedan sectores por generar: mantén el redibujo del respaldo vectorial.
+	queue_redraw()
+
+
+## Milisegundos transcurridos desde una marca de Time.get_ticks_usec().
+func _ms_desde(inicio: int) -> float:
+	return float(Time.get_ticks_usec() - inicio) / 1000.0
+
+
+## Crea (o regenera) la textura de un sector. Si ya había una textura válida se
+## mantiene dibujada mientras la nueva se rasteriza y se sustituye al terminar:
+## un cambio de zoom no provoca parpadeos.
+func _crear_chunk(clave: Vector2i, lx: float) -> void:
+	var lx_c := _lx_cache(lx)
+	var rect := _rect_chunk(clave)
+	var tam := _tam_chunk(rect, lx_c, _lado_y(lx_c))
+	var margen := CHUNK_MARGEN * lx_c
+	var vp_tam := Vector2i(ceili(tam.x + margen * 2.0), ceili(tam.y + margen * 2.0))
+	if vp_tam.x <= 0 or vp_tam.y <= 0:
 		return
-	_cache = SubViewport.new()
-	_cache.name = "CacheSuelo"
-	_cache.size = Vector2i(ancho, alto)
-	_cache.transparent_bg = true
-	_cache.disable_3d = true
-	_cache.render_target_update_mode = SubViewport.UPDATE_ONCE
-	add_child(_cache)
-	var hijo = load("res://scripts/tablero.gd").new()
-	hijo.zoom_forzado = lx
+	var vp := SubViewport.new()
+	vp.name = "CacheSector_%d_%d" % [clave.x, clave.y]
+	vp.size = vp_tam
+	vp.transparent_bg = true
+	vp.disable_3d = true
+	vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+	add_child(vp)
+	var hijo = get_script().new()
+	hijo.zoom_forzado = lx_c
 	hijo.seguir_jugador = false
 	hijo.ambiente = false
-	hijo.mostrar_rejilla = false
+	# La rejilla solo se hornea en la vista de mapa completo, igual que antes.
+	hijo.mostrar_rejilla = mostrar_rejilla and not seguir_jugador
 	hijo.mostrar_minimapa = false
-	_cache.add_child(hijo)
-	hijo.size = Vector2(ancho, alto)
-	_cache_lx = lx
-	var cache_ref := _cache
-	# El SubViewport se renderiza en este frame; damos margen antes de usarlo.
-	get_tree().create_timer(0.1).timeout.connect(func() -> void:
-		if _cache == cache_ref:
-			_cache_listo = true
-			queue_redraw()
+	hijo.recorte = rect
+	vp.add_child(hijo)
+	hijo.size = Vector2(vp_tam)
+	hijo.set_process(false)
+	var dato: Dictionary = _chunks.get(clave, {})
+	dato["vp_pendiente"] = vp
+	dato["lx_pendiente"] = lx_c
+	dato["espera"] = 0
+	_chunks[clave] = dato
+	_en_proceso[clave] = true
+
+
+## Da por terminada la rasterización de un sector pendiente: sustituye la
+## textura vieja (si la había) por la nueva.
+func _rematar_chunk(clave: Vector2i) -> void:
+	_en_proceso.erase(clave)
+	var dato = _chunks.get(clave)
+	if dato == null:
+		return
+	var vp: SubViewport = dato.get("vp_pendiente")
+	if vp == null:
+		return
+	var viejo: SubViewport = dato.get("vp")
+	if viejo != null and is_instance_valid(viejo):
+		viejo.queue_free()
+	dato["vp"] = vp
+	dato["vp_pendiente"] = null
+	dato["lx"] = dato.get("lx_pendiente", _lx_cache(_lado()))
+	dato["espera"] = 0
+	queue_redraw()
+
+
+## Libera la textura de un sector (lista o en proceso) y lo saca de los mapas.
+func _liberar_chunk(clave: Vector2i) -> void:
+	var dato = _chunks.get(clave)
+	if dato == null:
+		return
+	for campo in ["vp", "vp_pendiente"]:
+		var vp = dato.get(campo)
+		if vp != null and is_instance_valid(vp):
+			(vp as Node).queue_free()
+	_chunks.erase(clave)
+	_en_proceso.erase(clave)
+
+
+## ¿Hay que crear (o regenerar) la textura de este sector? `regenerar` solo es
+## cierto cuando el zoom ya se asentó: durante la rueda se conserva lo anterior.
+func _necesita_chunk(clave: Vector2i, objetivo: float, regenerar: bool) -> bool:
+	if _en_proceso.has(clave):
+		return false
+	var dato = _chunks.get(clave)
+	if dato == null or dato.get("vp") == null:
+		return true
+	return regenerar and absf(float(dato["lx"]) - objetivo) > 0.01
+
+
+## Tope duro de memoria: si hay más sectores que CHUNK_MAX se sueltan los más
+## lejanos a la cámara (nunca uno visible).
+func _limitar_chunks(visibles: Dictionary) -> void:
+	if _chunks.size() <= CHUNK_MAX:
+		return
+	var claves: Array = _chunks.keys()
+	var centro := _orden_centro
+	claves.sort_custom(func(a: Vector2i, b: Vector2i) -> bool:
+		return (a - centro).length_squared() > (b - centro).length_squared()
+	)
+	for clave in claves:
+		if _chunks.size() <= CHUNK_MAX:
+			break
+		if visibles.has(clave):
+			continue
+		_liberar_chunk(clave)
+
+
+## Sectores que tocan la pantalla ahora: se prueba la caja proyectada de cada
+## sector contra el Control (el área real visible, no solo las fronteras).
+func _chunks_de_vista(lx: float, ly: float, origen: Vector2) -> Dictionary:
+	var salida := {}
+	var pantalla := Rect2(Vector2.ZERO, size)
+	var maximo := _chunks_totales()
+	for cy in maximo.y:
+		for cx in maximo.x:
+			var clave := Vector2i(cx, cy)
+			var rect := _rect_chunk(clave)
+			var caja := Rect2(origen + _esquina_chunk(rect, lx, ly), _tam_chunk(rect, lx, ly))
+			if caja.intersects(pantalla):
+				salida[clave] = true
+	return salida
+
+
+## Expande un conjunto de sectores `anillos` posiciones (recortado al mapa).
+func _expandir_chunks(base: Dictionary, anillos: int) -> Dictionary:
+	var salida := {}
+	var maximo := _chunks_totales()
+	for clave in base:
+		for dy in range(-anillos, anillos + 1):
+			for dx in range(-anillos, anillos + 1):
+				var k := Vector2i(clave.x + dx, clave.y + dy)
+				if k.x < 0 or k.y < 0 or k.x >= maximo.x or k.y >= maximo.y:
+					continue
+				salida[k] = true
+	return salida
+
+
+## Comparador de la cola: primero los sectores más cerca del centro de la vista.
+func _orden_chunks(a: Vector2i, b: Vector2i) -> bool:
+	return (a - _orden_centro).length_squared() < (b - _orden_centro).length_squared()
+
+
+## Sector que contiene el centro de la cámara (o el del mapa si no se sigue).
+func _chunk_camara() -> Vector2i:
+	var c := Vector2(float(Mapas.ANCHO) * 0.5, float(Mapas.ALTO) * 0.5)
+	if seguir_jugador:
+		c = _camara_celda
+	return Vector2i(floori(c.x / float(CHUNK)), floori(c.y / float(CHUNK)))
+
+
+## Número de sectores del mapa (la última fila/columna puede ser parcial).
+func _chunks_totales() -> Vector2i:
+	return Vector2i(ceili(float(Mapas.ANCHO) / CHUNK), ceili(float(Mapas.ALTO) / CHUNK))
+
+
+## Celdas que cubre un sector, recortadas al mapa.
+func _rect_chunk(clave: Vector2i) -> Rect2i:
+	var x0 := clave.x * CHUNK
+	var y0 := clave.y * CHUNK
+	return Rect2i(x0, y0, mini(CHUNK, Mapas.ANCHO - x0), mini(CHUNK, Mapas.ALTO - y0))
+
+
+## Esquina superior (en pantalla) de la caja proyectada de un rectángulo de
+## celdas: el mínimo de (x - y) * lx/2 y de (x + y) * ly/2.
+func _esquina_chunk(rect: Rect2i, lx: float, ly: float) -> Vector2:
+	return Vector2(
+		float(rect.position.x - rect.end.y) * lx * 0.5,
+		float(rect.position.x + rect.position.y) * ly * 0.5
 	)
 
 
+## Tamaño en pantalla de la caja proyectada de un rectángulo de celdas.
+func _tam_chunk(rect: Rect2i, lx: float, ly: float) -> Vector2:
+	var largo := float(rect.size.x + rect.size.y)
+	return Vector2(largo * lx * 0.5, largo * ly * 0.5)
+
+
+## Dibuja la textura de cada sector ya rasterizado. El caché se hizo a un lx
+## cuantizado: se estira a la caja del sector en el zoom actual (la proyección
+## es lineal), así queda alineado aunque el zoom haya cambiado.
+func _dibujar_chunks(lx: float, ly: float, origen: Vector2) -> void:
+	var pantalla := Rect2(Vector2.ZERO, size)
+	for clave in _chunks:
+		var dato: Dictionary = _chunks[clave]
+		var vp: SubViewport = dato.get("vp")
+		if vp == null or not is_instance_valid(vp):
+			continue
+		var rect := _rect_chunk(clave)
+		var escala := lx / maxf(1.0, float(dato.get("lx", lx)))
+		var margen := CHUNK_MARGEN * lx
+		var destino := Rect2(
+			origen + _esquina_chunk(rect, lx, ly) - Vector2(margen, margen),
+			Vector2(vp.size) * escala
+		)
+		if not destino.intersects(pantalla):
+			continue
+		draw_texture_rect(vp.get_texture(), destino, false)
+
+
+## Respaldo vectorial del streaming: dibuja suelo, decoración y rejilla de las
+## celdas visibles que caen en sectores aún sin textura. Es el mismo dibujo
+## directo de siempre limitado a los sectores pendientes: sin huecos ni
+## parpadeos mientras se generan.
+func _dibujar_suelo_pendiente(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> void:
+	for clave in _chunks_de_vista(lx, ly, origen):
+		var dato = _chunks.get(clave)
+		if dato != null and dato.get("vp") != null:
+			continue
+		var rect := _rect_chunk(clave).intersection(vista)
+		if rect.size.x <= 0 or rect.size.y <= 0:
+			continue
+		for d in range(rect.position.x + rect.position.y, rect.end.x + rect.end.y - 1):
+			var x0 := maxi(rect.position.x, d - (rect.end.y - 1))
+			var x1 := mini(rect.end.x - 1, d - rect.position.y)
+			for x in range(x0, x1 + 1):
+				var c := Vector2i(x, d - x)
+				if not _rombo_visible(c, lx, ly, origen):
+					continue
+				_dibujar_suelo(c, lx, ly, origen)
+				_dibujar_decoracion(c, lx, ly, origen)
+				if not seguir_jugador and mostrar_rejilla:
+					draw_polyline(_rombo_cerrado(c, lx, ly, origen), COLOR_REJILLA, 1.0)
+
+
 ## Ancho de celda cuantizado a múltiplos de 4 px: dos muescas de rueda que
-## cambian lx menos que eso reutilizan el mismo caché del suelo.
+## cambian lx menos que eso reutilizan las mismas texturas de sector.
 func _lx_cache(lx: float) -> float:
 	return maxf(1.0, roundf(lx / 4.0) * 4.0)
 
 
-## Rectángulo donde cae el mapa completo con el zoom actual. El caché puede
-## haberse rasterizado con otro lx cuantizado: estirar su textura a esta caja
-## mantiene el suelo alineado con la proyección mientras llega el nuevo caché.
-func _rect_cache(lx: float, origen: Vector2) -> Rect2:
-	var w := float(Mapas.ANCHO)
-	var h := float(Mapas.ALTO)
-	return Rect2(
-		origen - Vector2(h * lx * 0.5, 0.0),
-		Vector2((w + h) * lx * 0.5, (w + h) * lx * 0.25)
-	)
+## Métricas del tablero para el HUD y las pruebas. Claves exactas:
+##  - fps / frame_ms: ritmo real y duración del último frame.
+##  - cache_ms: tiempo de generación de sectores en el último frame.
+##  - chunks_cargados / chunks_precargados / chunks_pendientes: sectores con
+##    textura lista, de ellos cuántos fuera de la vista y cuántos deseados aún
+##    sin textura (o desactualizada respecto al zoom actual).
+##  - entidades_activas / entidades_suspendidas: las rellena principal.gd.
+##  - objetos_visibles: obstáculos y tramos de edificio dibujados.
+##  - cache_mb: memoria de las texturas de sector (RGBA8).
+func estadisticas() -> Dictionary:
+	var cargados := 0
+	var precargados := 0
+	var bytes := 0
+	for clave in _chunks:
+		var dato: Dictionary = _chunks[clave]
+		for campo in ["vp", "vp_pendiente"]:
+			var vp: SubViewport = dato.get(campo)
+			if vp == null or not is_instance_valid(vp):
+				continue
+			bytes += int(vp.size.x) * int(vp.size.y) * 4
+			if campo == "vp":
+				cargados += 1
+				if not _chunks_visibles.has(clave):
+					precargados += 1
+	var objetivo := _lx_cache(_lado())
+	var pendientes := 0
+	for clave in _chunks_deseados:
+		var dato = _chunks.get(clave)
+		if (
+			dato == null or dato.get("vp") == null
+			or absf(float(dato.get("lx", 0.0)) - objetivo) > 0.01
+		):
+			pendientes += 1
+	return {
+		"fps": Engine.get_frames_per_second(),
+		"frame_ms": snappedf(_frame_ms, 0.01),
+		"cache_ms": snappedf(_cache_ms, 0.01),
+		"chunks_cargados": cargados,
+		"chunks_precargados": precargados,
+		"chunks_pendientes": pendientes,
+		"entidades_activas": 0,
+		"entidades_suspendidas": 0,
+		"objetos_visibles": _objetos_visibles,
+		"cache_mb": snappedf(float(bytes) / 1048576.0, 0.01),
+	}
 
 
 ## Resaltados de rango/AoE encima del suelo cacheado.
@@ -2281,9 +2616,10 @@ func _gui_input(event: InputEvent) -> void:
 			celda_clicada_derecha.emit(c)
 
 
-## Ajusta el zoom de exploración en pasos de una celda visible (14-24). El
-## caché del suelo no se rehace en cada muesca: espera a que la rueda pare
-## (ZOOM_ESPERA) y entonces lo reconstruye a un lx cuantizado.
+## Ajusta el zoom de exploración en pasos de una celda visible (14-24). Los
+## sectores no se regeneran en cada muesca: se sigue dibujando su textura
+## estirada y, cuando la rueda para (ZOOM_ESPERA), se regeneran poco a poco a
+## un lx cuantizado, empezando por los visibles.
 func _cambiar_zoom(paso: float) -> void:
 	celdas_visibles = clampf(celdas_visibles + paso, CELDAS_VISIBLES_MIN, CELDAS_VISIBLES_MAX)
 	_zoom_pendiente = ZOOM_ESPERA

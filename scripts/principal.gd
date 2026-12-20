@@ -17,6 +17,15 @@ const MIN_HABILIDADES := 2
 const VELOCIDAD_CELDAS := 4.0
 ## Velocidad con la que vagan los monstruos dentro de su zona.
 const VELOCIDAD_ERRANTE := 1.6
+## LOD de los monstruos del mundo por distancia Manhattan al jugador (celdas).
+## Cerca (< 8): IA completa, movimiento y animación normal. Media (8-16): la IA
+## se actualiza a la mitad de frecuencia. Lejos (> 16): suspendida por completo
+## (conserva posición, vida, zona y estado; se reactiva al acercarse).
+const LOD_RADIO_CERCA := 8
+const LOD_RADIO_MEDIA := 16
+const LOD_ACTIVA := 0
+const LOD_PARCIAL := 1
+const LOD_SUSPENDIDA := 2
 # Marco 9-patch opcional para el panel lateral (se ignora si falta el asset).
 const RUTA_MARCO_PANEL := "res://assets/fantasy-ui-borders/PNG/Default/Border/panel-border-001.png"
 
@@ -91,6 +100,11 @@ var _enemigos_visual: Dictionary = {}
 var _enemigos_camino: Dictionary = {}
 ## Tiempo de descanso antes de elegir un nuevo objetivo de vagabundeo.
 var _enemigos_espera: Dictionary = {}
+## Tiempo acumulado de cada monstruo de distancia media: su IA corre a la mitad
+## de frecuencia pero con el delta completo, así la velocidad no cambia.
+var _enemigos_dt: Dictionary = {}
+## Alterna en cada fotograma: los monstruos medios piensan en uno de cada dos.
+var _lod_mitad := false
 var _destino := Vector2i(-1, -1)
 var _raton_presionado := false
 ## Última celda lógica que conoce el movimiento. Si `mundo_pos` difiere es que
@@ -109,6 +123,7 @@ var _tiempo_fps := 0.0
 var lbl_estado: Label
 var lbl_stats: Label
 var lbl_fps: Label
+var lbl_diagnostico: Label
 var caja_habilidades: VBoxContainer
 var botones_habilidad: Dictionary = {}
 var registro: RichTextLabel
@@ -155,12 +170,11 @@ func _process(delta: float) -> void:
 	_actualizar_enemigos_errantes(delta)
 	tablero.enemigos_visuales = _enemigos_visual
 
-	# Contador de FPS (se refresca 4 veces por segundo).
+	# Contador de FPS y línea de diagnóstico (se refresca 4 veces por segundo).
 	_tiempo_fps += delta
 	if _tiempo_fps >= 0.25:
 		_tiempo_fps = 0.0
-		if lbl_fps:
-			lbl_fps.text = "FPS: %d" % Engine.get_frames_per_second()
+		_actualizar_diagnostico()
 	_comprobar_zona()
 
 
@@ -839,6 +853,7 @@ func _reiniciar_mundo() -> void:
 	_enemigos_visual = {}
 	_enemigos_camino = {}
 	_enemigos_espera = {}
+	_enemigos_dt = {}
 	var i := 0
 	for pos in Mapas.ENEMIGOS_INICIO:
 		i += 1
@@ -878,6 +893,7 @@ func _construir_pueblo() -> void:
 	_enemigos_visual = {}
 	_enemigos_camino = {}
 	_enemigos_espera = {}
+	_enemigos_dt = {}
 	for i in mundo_enemigos.size():
 		_enemigos_visual[i] = Vector2(mundo_enemigos[i]["pos"])
 
@@ -924,6 +940,12 @@ func _construir_pueblo() -> void:
 	lbl_fps = Label.new()
 	lbl_fps.modulate = Color(0.7, 0.75, 0.85)
 	panel.add_child(lbl_fps)
+
+	# Línea de diagnóstico: rendimiento del tablero y reparto de LOD de monstruos.
+	lbl_diagnostico = Label.new()
+	lbl_diagnostico.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	lbl_diagnostico.modulate = Color(0.62, 0.7, 0.8)
+	panel.add_child(lbl_diagnostico)
 
 	panel.add_child(HSeparator.new())
 
@@ -974,6 +996,7 @@ func _construir_pueblo() -> void:
 	_refrescar_pueblo()
 	_log("Bienvenido a la isla. %d enemigos esperan." % mundo_enemigos.size())
 	_comprobar_zona()
+	_actualizar_diagnostico()
 
 
 func _refrescar_pueblo() -> void:
@@ -995,6 +1018,48 @@ func _refrescar_pueblo() -> void:
 	lbl_stats.text = "Enemigos restantes: %d\nPosición: (%d, %d)" % [mundo_enemigos.size(), mundo_pos.x, mundo_pos.y]
 	if vida_guardada >= 0:
 		lbl_stats.text += "\nHeridas pendientes: %d de vida (la Sanadora te cura)" % vida_guardada
+
+
+## Línea de diagnóstico del pueblo (4 veces por segundo): FPS y milisegundos por
+## frame, más los datos que exponga el tablero (caché, chunks y objetos
+## visibles) si implementa `estadisticas()`, y el reparto LOD de los monstruos.
+## Tolera que tablero.gd aún no tenga `estadisticas()`.
+func _actualizar_diagnostico() -> void:
+	var fps := Engine.get_frames_per_second()
+	var frame_ms := 1000.0 / float(fps) if fps > 0 else 0.0
+	if lbl_fps:
+		lbl_fps.text = "FPS: %d" % fps
+	if lbl_diagnostico == null:
+		return
+	var est := estadisticas_entidades()
+	var texto := "FPS %d · frame %.1f ms · entidades %d/%d/%d (act/media/susp) · total %d" % [
+		fps, frame_ms,
+		int(est["activas"]), int(est["medias"]), int(est["suspendidas"]), int(est["total"]),
+	]
+	if tablero != null and tablero.has_method("estadisticas"):
+		var datos: Dictionary = tablero.estadisticas()
+		var cache_ms := -1.0
+		var chunks := -1
+		var objetos := -1
+		# Se aceptan variantes de nombre ("cache_ms", "ms_cache", "chunks_visibles"...).
+		for clave in datos:
+			var nombre := str(clave).to_lower()
+			var valor = datos[clave]
+			if typeof(valor) != TYPE_INT and typeof(valor) != TYPE_FLOAT:
+				continue
+			if nombre.contains("cache") and cache_ms < 0.0:
+				cache_ms = float(valor)
+			elif nombre.contains("chunk") and chunks < 0:
+				chunks = int(valor)
+			elif (nombre.contains("objeto") or nombre.contains("entidad") or nombre.contains("visible")) and objetos < 0:
+				objetos = int(valor)
+		if cache_ms >= 0.0:
+			texto += " · caché %.1f ms" % cache_ms
+		if chunks >= 0:
+			texto += " · chunks %d" % chunks
+		if objetos >= 0:
+			texto += " · objetos %d" % objetos
+	lbl_diagnostico.text = texto
 
 
 # =====================================================================
@@ -1310,28 +1375,47 @@ func _cancelar_destino() -> void:
 		tablero.caminando = false
 
 
-## Movimiento continuo de los monstruos dentro de su zona de vagabundeo.
+## Movimiento continuo de los monstruos dentro de su zona de vagabundeo, con LOD
+## por distancia al jugador: cerca se actualiza cada fotograma; a media distancia
+## uno de cada dos (con su delta acumulado, para no alterar la velocidad); lejos
+## no se calcula nada y se conservan posición, vida, zona y ruta. Al acercarse el
+## jugador el monstruo se reactiva solo.
 func _actualizar_enemigos_errantes(delta: float) -> void:
+	_lod_mitad = not _lod_mitad
 	for i in mundo_enemigos.size():
 		var e: Dictionary = mundo_enemigos[i]
+		var nivel := _lod_nivel(e["pos"])
+		if nivel == LOD_SUSPENDIDA:
+			continue
+		var dt := delta
+		if nivel == LOD_PARCIAL:
+			_enemigos_dt[i] = float(_enemigos_dt.get(i, 0.0)) + delta
+			if not _lod_mitad:
+				continue
+			dt = float(_enemigos_dt[i])
+			_enemigos_dt[i] = 0.0
+		else:
+			_enemigos_dt[i] = 0.0
 		var pos_cont: Vector2 = _enemigos_visual.get(i, Vector2(e["pos"]))
 		var camino: Array = _enemigos_camino.get(i, [])
 		if camino.is_empty():
 			# Descansa y, al acabar, elige un nuevo rincón de la zona.
-			var espera: float = float(_enemigos_espera.get(i, 0.0)) - delta
+			var espera: float = float(_enemigos_espera.get(i, 0.0)) - dt
 			_enemigos_espera[i] = espera
 			if espera <= 0.0:
 				_elegir_objetivo_errante(i)
 				camino = _enemigos_camino.get(i, [])
 			_enemigos_visual[i] = pos_cont
 			continue
-		var restante := VELOCIDAD_ERRANTE * delta
+		# Ocupación del fotograma: no cambia mientras este monstruo se mueve.
+		var ocupadas := _ocupadas_enemigos_errantes(i)
+		var restante := VELOCIDAD_ERRANTE * dt
 		while restante > 0.0 and not camino.is_empty():
 			var siguiente: Vector2i = camino[0]
 			# No pisa al jugador ni a otro monstruo y, como la ruta va suavizada
 			# (con tramos en diagonal), tampoco cruza sus casillas al cortar
 			# esquinas: se comprueba la línea entera con supercover.
-			if not _linea_libre(e["pos"], siguiente, _ocupadas_enemigos_errantes(i)):
+			if not _linea_libre(e["pos"], siguiente, ocupadas):
 				camino.clear()
 				_enemigos_espera[i] = randf_range(0.4, 1.2)
 				pos_cont = Vector2(e["pos"])
@@ -1350,6 +1434,38 @@ func _actualizar_enemigos_errantes(delta: float) -> void:
 			_enemigos_espera[i] = randf_range(0.5, 2.0)
 		_enemigos_camino[i] = camino
 		_enemigos_visual[i] = pos_cont
+
+
+## Nivel de LOD de un monstruo según su distancia Manhattan al jugador.
+func _lod_nivel(pos: Vector2i) -> int:
+	var d := _distancia(mundo_pos, pos)
+	if d < LOD_RADIO_CERCA:
+		return LOD_ACTIVA
+	if d <= LOD_RADIO_MEDIA:
+		return LOD_PARCIAL
+	return LOD_SUSPENDIDA
+
+
+## Recuento de monstruos del mundo por nivel de LOD. Claves: activas, medias,
+## suspendidas y total (lo usan el panel de diagnóstico y las pruebas).
+func estadisticas_entidades() -> Dictionary:
+	var activas := 0
+	var medias := 0
+	var suspendidas := 0
+	for e in mundo_enemigos:
+		match _lod_nivel(e["pos"]):
+			LOD_ACTIVA:
+				activas += 1
+			LOD_PARCIAL:
+				medias += 1
+			_:
+				suspendidas += 1
+	return {
+		"activas": activas,
+		"medias": medias,
+		"suspendidas": suspendidas,
+		"total": mundo_enemigos.size(),
+	}
 
 
 ## Elige una celda libre dentro de la zona del monstruo y calcula su ruta.
@@ -1567,6 +1683,7 @@ func _descartar_pueblo() -> void:
 	lbl_estado = null
 	lbl_stats = null
 	lbl_fps = null
+	lbl_diagnostico = null
 	registro = null
 	_destino = Vector2i(-1, -1)
 	_raton_presionado = false
@@ -1574,6 +1691,7 @@ func _descartar_pueblo() -> void:
 	_recalcular_pendiente = false
 	_enemigos_camino = {}
 	_enemigos_espera = {}
+	_enemigos_dt = {}
 
 
 # =====================================================================
