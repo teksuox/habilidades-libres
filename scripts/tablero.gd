@@ -16,7 +16,8 @@ extends Control
 ##  - Mapa completo (por defecto): encaja todo el mapa en el Control. Es la que
 ##    usa el combate.
 ##  - Cámara que sigue al jugador (seguir_jugador = true): escala fija (rombo
-##    de 30-72 px de ancho) centrada en el personaje, con recorte en los bordes
+##    de 36-86 px de ancho, zoom con la rueda entre 14 y 24 celdas visibles),
+##    con zona muerta en pantalla, adelanto de marcha, recorte en los bordes
 ##    del mapa y un minimapa ortogonal en la esquina superior derecha. Es la de
 ##    exploración.
 
@@ -33,15 +34,33 @@ const COLOR_TEXTO := Color(1, 1, 1)
 const COLOR_REJILLA := Color(0.067, 0.078, 0.102, 0.55)
 
 # --- Cámara de seguimiento ---
-# Con la cámara activa se ven ~24 celdas de ancho. El tamaño de celda no
-# depende del tamaño del mundo: el mapa puede crecer sin cambiar el zoom.
-const CELDAS_VISIBLES := 22.0
+# Con la cámara activa se ven ~18 celdas de ancho (la rueda del ratón ajusta
+# entre 14 y 24). El tamaño de celda no depende del tamaño del mundo: el mapa
+# puede crecer sin cambiar el zoom.
+var celdas_visibles := 18.0
+const CELDAS_VISIBLES_MIN := 14.0
+const CELDAS_VISIBLES_MAX := 24.0
 # Ancho del rombo de celda con la cámara activa (el alto siempre es la mitad).
-# Un mínimo bajo deja las casillas pequeñas incluso en ventanas estrechas.
-const CELDA_ANCHA_MIN := 40.0
-const CELDA_ANCHA_MAX := 72.0
+# 36 px es el mínimo legible y 86 px es la celda real de Wakfu a escala 1:1.
+const CELDA_ANCHA_MIN := 36.0
+const CELDA_ANCHA_MAX := 86.0
 # Aspecto isométrico 2:1: alto = ancho * RELACION_ISO.
 const RELACION_ISO := 0.5
+
+# --- Sensación de cámara ---
+# Zona muerta en pantalla (fracción del Control): el jugador se mueve dentro
+# de ella sin arrastrar la cámara.
+const CAMARA_ZONA_X := 0.12
+const CAMARA_ZONA_Y := 0.08
+# Adelanto de la cámara en la dirección de marcha, en celdas.
+const CAMARA_ADELANTO := 1.5
+# Rigidez del suavizado exponencial al salir de la zona muerta:
+# t = 1 - exp(-CAMARA_RIGIDEZ * delta).
+const CAMARA_RIGIDEZ := 9.0
+# El adelanto entra y sale algo más despacio que el seguimiento.
+const CAMARA_RIGIDEZ_ADELANTO := 6.0
+# Tiempo sin tocar la rueda antes de rehacer el caché del suelo (segundos).
+const ZOOM_ESPERA := 0.15
 
 # --- Hierba animada sobre el caché ---
 # El suelo estático se cachea, así que el viento se repinta solo alrededor del
@@ -73,11 +92,13 @@ const RUTA_ENEMIGO_3 := "res://assets/pipoya/enemigos/enemy_03.png"
 const TAM_JUGADOR := 32
 const TAM_MONSTRUO := 32
 # Tamaño de los personajes respecto al ancho de celda (lx): el jugador ocupa
-# claramente más de una casilla y los monstruos algo menos, al estilo Wakfu.
-const ESCALA_JUGADOR := 2.1
-const ESCALA_MONSTRUO := 1.6
+# ~1.2-1.5 celdas de alto y los monstruos algo menos, al estilo Wakfu. El
+# tamaño final se redondea a múltiplos del arte (32 px) para que el pixel art
+# no tiemble al escalar con filtro nearest.
+const ESCALA_JUGADOR := 1.4
+const ESCALA_MONSTRUO := 1.15
 # Los NPC del pueblo ocupan algo menos que el jugador para que la plaza respire.
-const ESCALA_NPC := 1.35
+const ESCALA_NPC := 1.05
 # Velocidad del ciclo de caminata (fotogramas por segundo) de los NPC quietos.
 const VELOCIDAD_ANIM_NPC := 5.0
 const FRAMES := 3
@@ -113,6 +134,10 @@ var ambiente := false
 ## El setter redibuja al cambiarla desde fuera.
 var seguir_jugador := false:
 	set(valor):
+		if valor and not seguir_jugador:
+			# Al entrar en la vista de exploración la cámara arranca de nuevo
+			# pegada al jugador.
+			_camara_inicializada = false
 		seguir_jugador = valor
 		if is_inside_tree():
 			queue_redraw()
@@ -122,18 +147,51 @@ var _acumulado_redibujo := 0.0
 # cubo en cada _draw.
 var _cmp_profundidad: Callable
 
+# --- Cámara con zona muerta ---
+# Celda continua que queda en el centro del Control. Es el estado propio de la
+# cámara: el jugador se mueve dentro de la zona muerta sin arrastrarla.
+var _camara_celda := Vector2.ZERO
+var _camara_inicializada := false
+# Última posición del jugador (en celdas) para deducir su dirección de marcha.
+var _camara_ultima_jug := Vector2.ZERO
+# Adelanto suavizado en la dirección de marcha (en celdas).
+var _adelanto := Vector2.ZERO
+
+# --- Edificios ---
+# Grupos de celdas "C" contiguas (flood-fill): cada grupo es UN edificio con
+# huella propia. Se calculan una sola vez porque el mapa es estático.
+var _edificios: Array = []
+var _edificio_de: Dictionary = {}
+var _edificios_listos := false
+# Por edificio: sus bandas diagonales ya agrupadas y ordenadas (banda, celdas y
+# la entidad de dibujo reutilizable). Evita escanear la huella entera por banda
+# en cada redibujado.
+var _bandas_edificios: Array = []
+# Acumuladores de la sopa de triángulos de una banda: toda su geometría
+# vectorial (tejados, muros, ventanas, líneas y chimenea) se envía al render con
+# UNA llamada a RenderingServer. Cada banda guarda su sopa y solo la rehace si
+# cambia el lx cuantizado (igual que el caché del suelo).
+var _sopa_puntos := PackedVector2Array()
+var _sopa_colores := PackedColorArray()
+var _sopa_indices := PackedInt32Array()
+# Entidades de obstáculo precomputadas para el `obstaculos` actual,
+# indexadas por banda diagonal.
+var _obst_cache_origen: Dictionary = {}
+var _obst_por_banda: Dictionary = {}
+# Cubos por diagonal reutilizados entre redibujados (se vacían, no se recrean).
+var _cubos: Array = []
+
 # --- Caché del suelo estático -------------------------------------------
 # El terreno se dibuja una vez en un SubViewport y luego se pinta como una
 # única textura cada frame. Se regenera solo si cambia el zoom.
 var zoom_forzado := 0.0
+# Segundos que quedan antes de rehacer el caché tras la última muesca de zoom.
+var _zoom_pendiente := 0.0
 var mostrar_rejilla := true
 var mostrar_minimapa := true
 var _cache: SubViewport
 var _cache_lx := 0.0
 var _cache_listo := false
-# Desfase entre el origen del caché y el del tablero principal: se compensa al
-# dibujar la textura para que suelo, personajes y monstruos queden alineados.
-var _cache_desfase := Vector2.ZERO
 # Ruta del spritesheet idle del personaje elegido (la fija principal.gd).
 var ruta_jugador := RUTA_JUGADOR
 
@@ -201,6 +259,16 @@ func _cargar(ruta: String) -> Texture2D:
 func _process(delta: float) -> void:
 	_tiempo += delta
 	_actualizar_animaciones(delta)
+	# La cámara se actualiza cada frame (el suavizado depende de delta); el
+	# redibujo puede ir a menos fps cuando no hay movimiento.
+	if seguir_jugador and zoom_forzado <= 0.0:
+		_actualizar_camara(delta)
+	# Tras la última muesca de zoom se da un respiro antes de rehacer el caché.
+	if _zoom_pendiente > 0.0:
+		_zoom_pendiente -= delta
+		if _zoom_pendiente <= 0.0:
+			_zoom_pendiente = 0.0
+			queue_redraw()
 	# Al caminar hace falta máxima fluidez; quieto basta con ~30 fps para
 	# la hierba mecida y los monstruos errantes.
 	if caminando:
@@ -276,13 +344,13 @@ func _direccion_de(delta: Vector2, actual: int) -> int:
 # =====================================================================
 
 ## Ancho en píxeles del rombo de cada celda. Con la cámara activa es fijo
-## (entre 30 y 72 px) para que el zoom no dependa del tamaño del mundo; sin
-## cámara se encoge lo necesario para que todo el mapa quepa en el Control.
+## (entre 36 y 86 px según el zoom) para que el zoom no dependa del tamaño del
+## mundo; sin cámara se encoge lo necesario para que todo el mapa quepa.
 func _lado() -> float:
 	if zoom_forzado > 0.0:
 		return zoom_forzado
 	if seguir_jugador:
-		return clampf(size.x / CELDAS_VISIBLES, CELDA_ANCHA_MIN, CELDA_ANCHA_MAX)
+		return clampf(size.x / celdas_visibles, CELDA_ANCHA_MIN, CELDA_ANCHA_MAX)
 	var total := float(Mapas.ANCHO + Mapas.ALTO)
 	if total <= 0.0:
 		return 0.0
@@ -356,7 +424,10 @@ func _cerrar(poli: PackedVector2Array) -> PackedVector2Array:
 
 
 ## Esquina superior del rombo del mapa en coordenadas del Control. Con la
-## cámara activa se centra en el jugador y se recorta a los bordes del mapa.
+## cámara activa se centra en `_camara_celda` (estado propio de la cámara, no
+## la posición directa del jugador). El recorte a los bordes del mapa ya lo
+## hace `_actualizar_camara` antes de suavizar, así que aquí no se recorta:
+## recortar después del suavizado haría temblar la cámara en los bordes.
 func _origen() -> Vector2:
 	var lx := _lado()
 	var ly := _lado_y(lx)
@@ -372,20 +443,93 @@ func _origen() -> Vector2:
 	if not seguir_jugador:
 		# Encaja el mapa completo centrando su caja envolvente en el Control.
 		return Vector2((size.x - ancho) * 0.5 - min_x, (size.y - max_y) * 0.5)
-	# Centra la cámara en el jugador (posición continua, +0.5 para el centro).
-	var pos := _centro_jugador() + Vector2(0.5, 0.5)
-	var centro := Vector2((pos.x - pos.y) * lx * 0.5, (pos.x + pos.y) * ly * 0.5)
-	var origen := size * 0.5 - centro
-	# Recorte a los bordes del mapa para no mostrar vacío fuera de la isla.
-	if ancho <= size.x:
-		origen.x = (size.x - ancho) * 0.5 - min_x
+	if not _camara_inicializada:
+		_camara_celda = _centro_jugador() + Vector2(0.5, 0.5)
+		_camara_inicializada = true
+	var centro := Vector2(
+		(_camara_celda.x - _camara_celda.y) * lx * 0.5,
+		(_camara_celda.x + _camara_celda.y) * ly * 0.5
+	)
+	return size * 0.5 - centro
+
+
+## Actualiza la cámara con zona muerta, adelanto de marcha y suavizado
+## exponencial. Se llama cada frame desde _process mientras seguir_jugador está
+## activo. La zona muerta se desplaza con el adelanto: se ve más hacia donde
+## camina el jugador sin que el personaje se pegue al centro.
+func _actualizar_camara(delta: float) -> void:
+	if size.x <= 0.0 or size.y <= 0.0:
+		return
+	var lx := _lado()
+	var ly := _lado_y(lx)
+	if lx <= 0.0:
+		return
+	var jug := _centro_jugador() + Vector2(0.5, 0.5)
+	if not _camara_inicializada:
+		_camara_celda = _limitar_camara(jug, lx, ly)
+		_camara_inicializada = true
+		_camara_ultima_jug = jug
+		_adelanto = Vector2.ZERO
+		return
+	# Dirección de marcha a partir del desplazamiento visual (en celdas). Se
+	# ignora un salto grande (teletransporte, teletransportarse en combate…).
+	var dif := jug - _camara_ultima_jug
+	_camara_ultima_jug = jug
+	if dif.length() > 0.0001 and dif.length() <= SALTO_MAX:
+		var objetivo := dif.normalized() * CAMARA_ADELANTO
+		_adelanto = _adelanto.lerp(objetivo, 1.0 - exp(-CAMARA_RIGIDEZ_ADELANTO * delta))
 	else:
-		origen.x = clampf(origen.x, size.x - max_x, -min_x)
-	if max_y <= size.y:
-		origen.y = (size.y - max_y) * 0.5
+		_adelanto = _adelanto.lerp(Vector2.ZERO, 1.0 - exp(-CAMARA_RIGIDEZ_ADELANTO * 0.5 * delta))
+	# Desfase en pantalla entre el jugador y el centro de la cámara.
+	var d := jug - _camara_celda
+	var desfase := Vector2(d.x - d.y, (d.x + d.y) * RELACION_ISO) * (lx * 0.5)
+	var centro_zona := (
+		Vector2(_adelanto.x - _adelanto.y, (_adelanto.x + _adelanto.y) * RELACION_ISO) * (lx * 0.5)
+	)
+	var exceso := desfase - centro_zona
+	var mitad := Vector2(size.x * CAMARA_ZONA_X, size.y * CAMARA_ZONA_Y) * 0.5
+	var correccion := Vector2.ZERO
+	if absf(exceso.x) > mitad.x:
+		correccion.x = exceso.x - signf(exceso.x) * mitad.x
+	if absf(exceso.y) > mitad.y:
+		correccion.y = exceso.y - signf(exceso.y) * mitad.y
+	if correccion == Vector2.ZERO:
+		return
+	# De pantalla a celdas: inversa de la proyección isométrica.
+	var dc := Vector2(
+		correccion.x / lx + correccion.y / ly,
+		correccion.y / ly - correccion.x / lx
+	) * 0.5
+	# Clamp a los bordes del mapa ANTES de suavizar: el objetivo siempre es
+	# válido y la cámara no tiembla al chocar con el borde.
+	var objetivo_celda := _limitar_camara(_camara_celda + dc, lx, ly)
+	_camara_celda = _camara_celda.lerp(objetivo_celda, 1.0 - exp(-CAMARA_RIGIDEZ * delta))
+
+
+## Recorta la celda central de la cámara para que la vista nunca enseñe vacío
+## fuera del mapa. Si el mapa es más pequeño que el Control, lo centra.
+func _limitar_camara(c: Vector2, lx: float, ly: float) -> Vector2:
+	var w := float(Mapas.ANCHO)
+	var h := float(Mapas.ALTO)
+	var min_x := -h * lx * 0.5
+	var max_x := w * lx * 0.5
+	var max_y := (w + h) * ly * 0.5
+	var centro := Vector2((c.x - c.y) * lx * 0.5, (c.x + c.y) * ly * 0.5)
+	var x_min := min_x + size.x * 0.5
+	var x_max := max_x - size.x * 0.5
+	if x_min <= x_max:
+		centro.x = clampf(centro.x, x_min, x_max)
 	else:
-		origen.y = clampf(origen.y, size.y - max_y, 0.0)
-	return origen
+		centro.x = (min_x + max_x) * 0.5
+	var y_min := size.y * 0.5
+	var y_max := max_y - size.y * 0.5
+	if y_min <= y_max:
+		centro.y = clampf(centro.y, y_min, y_max)
+	else:
+		centro.y = max_y * 0.5
+	var a := centro.x * 2.0 / lx
+	var b := centro.y * 2.0 / ly
+	return Vector2((a + b) * 0.5, (b - a) * 0.5)
 
 
 ## Posición del jugador en coordenadas de celda (visual si está disponible).
@@ -467,8 +611,10 @@ func _draw() -> void:
 
 	_preparar_cache(lx)
 	if _cache_listo and _cache:
-		# Suelo estático cacheado: un solo comando para todo el mapa.
-		draw_texture_rect(_cache.get_texture(), Rect2(origen - _cache_desfase, Vector2(_cache.size)), false)
+		# Suelo estático cacheado: un solo comando para todo el mapa. La textura
+		# se estira a la caja del mapa en el zoom actual (la proyección es
+		# lineal), así queda alineada aunque el caché sea de un lx cuantizado.
+		draw_texture_rect(_cache.get_texture(), _rect_cache(lx, origen), false)
 		# El caché no puede mecerse: encima se repinta el viento cerca del jugador.
 		_dibujar_hierba_animada(lx, ly, origen)
 		_dibujar_resaltados_visibles(lx, ly, origen)
@@ -505,23 +651,38 @@ func _draw() -> void:
 ## Reúne obstáculos, jugador, enemigos y NPCs en cubos indexados por la parte
 ## entera de su profundidad (x + y). Sin ordenaciones por frame.
 func _cubos_entidades(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> Array:
-	# Cubos perezosos: solo se crea el array de las diagonales con entidades.
-	var cubos: Array = []
-	cubos.resize(Mapas.ANCHO + Mapas.ALTO + 1)
+	# Cubos reutilizados entre frames: solo se vacían las listas ya creadas.
+	if _cubos.size() != Mapas.ANCHO + Mapas.ALTO + 1:
+		_cubos.resize(Mapas.ANCHO + Mapas.ALTO + 1)
+	for i in _cubos.size():
+		var anterior = _cubos[i]
+		if anterior != null:
+			(anterior as Array).clear()
+	var cubos := _cubos
 	var margen := vista.grow(1)
+	# Huellas de edificios: estáticas, se calculan una vez (el caché no las usa).
+	if zoom_forzado <= 0.0:
+		_asegurar_edificios()
 
 	# Obstáculos: un margen de una celda deja entrar los sprites altos que
-	# sobresalen de su rombo.
-	for c in obstaculos:
-		if not _en_tablero(c) or not margen.has_point(c):
+	# sobresalen de su rombo. Van indexados por banda diagonal, así solo se
+	# recorren las diagonales que tocan la vista.
+	_asegurar_obstaculos()
+	var b0 := maxi(0, vista.position.x + vista.position.y - 1)
+	var b1 := mini(cubos.size() - 2, (vista.end.x - 1) + (vista.end.y - 1) + 1)
+	for b in range(b0, b1 + 1):
+		var lista_obs = _obst_por_banda.get(b)
+		if lista_obs == null:
 			continue
-		# Visibilidad antes que el tipo de terreno: descarta casi todo el mapa
-		# con la cámara activa y evita consultar el terreno de lo que no se ve.
-		if not _rombo_visible(c, lx, ly, origen):
-			continue
-		if Mapas.tipo_en(c)["nombre"] == "Agua":
-			continue  # el agua ya se dibuja como suelo
-		_agregar_entidad(cubos, float(c.x + c.y), {"tipo": "obstaculo", "celda": c})
+		for datos in lista_obs:
+			var c: Vector2i = datos["celda"]
+			if not margen.has_point(c):
+				continue
+			# Visibilidad antes que el tipo de terreno: descarta casi todo el
+			# mapa con la cámara activa.
+			if not _rombo_visible(c, lx, ly, origen):
+				continue
+			_agregar_datos(cubos, datos)
 
 	# Jugador (posición continua si hay visuales). Margen amplio: el sprite es
 	# más alto que una celda y no debe aparecer cortado en el borde de la vista.
@@ -547,16 +708,42 @@ func _cubos_entidades(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> A
 		if not _visible(_proyectar(pos.x + 0.5, pos.y + 0.5, lx, ly, origen), lx):
 			continue
 		_agregar_entidad(cubos, pos.x + pos.y, {"tipo": "npc", "npc": npc})
+
+	# Edificios: cada banda diagonal de la huella es una entidad propia con su
+	# profundidad (d = x + y + 1), así el jugador queda delante o detrás de cada
+	# tramo del edificio según su propia profundidad. El margen de culling
+	# crece con la altura para que un tejado alto no aparezca cortado.
+	# El caché del suelo no los pinta: su instancia hija no dibuja entidades.
+	if zoom_forzado <= 0.0:
+		# Culling por caja: si la caja proyectada del edificio no toca la vista,
+		# se descarta con una sola comprobación.
+		var vista_rect := Rect2(Vector2.ZERO, size).grow(lx * 0.5)
+		for i in _edificios.size():
+			var ed: Dictionary = _edificios[i]
+			if not _caja_edificio(ed, lx, ly, origen).intersects(vista_rect):
+				continue
+			var alto_total := (float(ed["muro"]) + float(ed["tejado"])) * lx
+			var alfa := -1.0
+			for datos in _bandas_edificios[i]:
+				var visible := false
+				for c in datos["celdas"]:
+					if _visible(_centro_celda(c, lx, ly, origen), alto_total + lx):
+						visible = true
+						break
+				if not visible:
+					continue
+				if alfa < 0.0:
+					# El alfa se suaviza una sola vez por edificio y frame.
+					alfa = _alfa_edificio(ed, lx, ly, origen)
+				var entidad: Dictionary = datos["entidad"]
+				entidad["alfa"] = alfa
+				_agregar_datos(cubos, entidad)
 	return cubos
 
 
-## Inserta una entidad en el cubo de su profundidad (creándolo si hace falta).
-func _agregar_entidad(cubos: Array, profundidad: float, datos: Dictionary) -> void:
-	# +1: el sprite se apoya en el borde frontal de su rombo, así que se dibuja
-	# después del suelo de su propia diagonal y no queda tapado al moverse.
-	var d := profundidad + 1.0
-	datos["_d"] = d
-	var i := clampi(int(floorf(d)), 0, cubos.size() - 1)
+## Inserta una entidad ya preparada en el cubo de su profundidad `_d`.
+func _agregar_datos(cubos: Array, datos: Dictionary) -> void:
+	var i := clampi(int(floorf(float(datos["_d"]))), 0, cubos.size() - 1)
 	var cubo = cubos[i]
 	if cubo == null:
 		cubo = []
@@ -564,9 +751,41 @@ func _agregar_entidad(cubos: Array, profundidad: float, datos: Dictionary) -> vo
 	cubo.append(datos)
 
 
+## Inserta una entidad en el cubo de su profundidad (creándolo si hace falta).
+func _agregar_entidad(cubos: Array, profundidad: float, datos: Dictionary) -> void:
+	# +1: el sprite se apoya en el borde frontal de su rombo, así que se dibuja
+	# después del suelo de su propia diagonal y no queda tapado al moverse.
+	datos["_d"] = profundidad + 1.0
+	_agregar_datos(cubos, datos)
+
+
+## Índice por banda diagonal de los obstáculos que se dibujan como entidad
+## (sin agua ni casas agrupadas). Se rehace solo si cambia `obstaculos`: el
+## mapa es estático durante la partida.
+func _asegurar_obstaculos() -> void:
+	if is_same(obstaculos, _obst_cache_origen):
+		return
+	_obst_cache_origen = obstaculos
+	_obst_por_banda.clear()
+	for c in obstaculos:
+		if not _en_tablero(c):
+			continue
+		var nombre := str(Mapas.tipo_en(c)["nombre"])
+		if nombre == "Agua":
+			continue  # el agua ya se dibuja como suelo
+		if nombre == "Casa" and _edificio_de.has(c):
+			continue  # las casas se dibujan agrupadas, una entidad por banda diagonal
+		var b: int = c.x + c.y
+		if not _obst_por_banda.has(b):
+			_obst_por_banda[b] = []
+		(_obst_por_banda[b] as Array).append({
+			"tipo": "obstaculo", "celda": c, "_d": float(b) + 1.0,
+		})
+
+
 ## Dibuja una entidad ya reunida (siempre en pie, sin cizallar).
 func _dibujar_entidad(e: Dictionary, fuente: Font, lx: float, ly: float, origen: Vector2) -> void:
-	match str(e["tipo"]):
+	match e["tipo"]:
 		"obstaculo":
 			_dibujar_obstaculo(e["celda"], lx, ly, origen)
 		"jugador":
@@ -575,6 +794,8 @@ func _dibujar_entidad(e: Dictionary, fuente: Font, lx: float, ly: float, origen:
 			_dibujar_enemigo(int(e["indice"]), e["datos"], fuente, lx, ly, origen)
 		"npc":
 			_dibujar_npc(e["npc"], fuente, lx, ly, origen)
+		"edificio":
+			_dibujar_edificio_banda(e, lx, origen)
 
 
 ## Comparador de profundidad dentro de un cubo (se reutiliza cada frame).
@@ -779,44 +1000,54 @@ func _dibujar_hierba_animada(lx: float, ly: float, origen: Vector2) -> void:
 	var cx := floori(pj.x)
 	var cy := floori(pj.y)
 	var dibujadas := 0
+	# Todas las briznas comparten color, tamaño y ancho: se acumulan y se
+	# pintan en UN draw_multiline en vez de dos comandos por mata.
+	var puntos := PackedVector2Array()
 	# Por anillos: primero lo más cercano al jugador y se corta al llegar al tope.
 	for radio in range(HIERBA_RADIO + 1):
 		for dx in range(-radio, radio + 1):
 			var dy := radio - absi(dx)
-			if _mata_animada(Vector2i(cx + dx, cy + dy), lx, ly, origen):
+			if _mata_animada(Vector2i(cx + dx, cy + dy), lx, ly, origen, puntos):
 				dibujadas += 1
-			if dy != 0 and _mata_animada(Vector2i(cx + dx, cy - dy), lx, ly, origen):
+			if dy != 0 and _mata_animada(Vector2i(cx + dx, cy - dy), lx, ly, origen, puntos):
 				dibujadas += 1
 			if dibujadas >= HIERBA_MAX_CELDAS:
-				return
+				break
+		if dibujadas >= HIERBA_MAX_CELDAS:
+			break
+	if not puntos.is_empty():
+		draw_multiline(puntos, Color(0.33, 0.6, 0.28, 0.95), maxf(1.0, ly * 0.8 * 0.05))
 
 
-## Dibuja una mata mecida si la celda es hierba transitable y libre. El hash
-## salpica la capa (no es una alfombra uniforme) y aporta su fase de viento.
-func _mata_animada(c: Vector2i, lx: float, ly: float, origen: Vector2) -> bool:
+## Añade una mata mecida a `puntos` si la celda es hierba transitable y libre.
+## El hash salpica la capa (no es una alfombra uniforme) y aporta su fase.
+func _mata_animada(
+		c: Vector2i, lx: float, ly: float, origen: Vector2, puntos: PackedVector2Array
+) -> bool:
 	if not _en_tablero(c) or obstaculos.has(c):
 		return false
 	var h := _hash_celda(c)
 	if h % 2 != 0 or _tipo_suelo(c) != "hierba":
 		return false
-	_dibujar_mata(_punto_rombo(c, _punto_celda(c, 11), lx, ly, origen), ly * 0.8, _fase(c, 13))
+	_acumular_mata(_punto_rombo(c, _punto_celda(c, 11), lx, ly, origen), ly * 0.8, _fase(c, 13), puntos)
 	return true
 
 
 ## Mata de tres briznas que se inclina con el viento.
 func _dibujar_mata(centro: Vector2, tam: float, fase: float) -> void:
+	var puntos := PackedVector2Array()
+	_acumular_mata(centro, tam, fase, puntos)
+	draw_multiline(puntos, Color(0.33, 0.6, 0.28, 0.95), maxf(1.0, tam * 0.05))
+
+
+## Añade los dos trazos de una mata a la lista de segmentos.
+func _acumular_mata(centro: Vector2, tam: float, fase: float, puntos: PackedVector2Array) -> void:
 	var vaiven := sin(fase) * tam * 0.1
-	var color := Color(0.33, 0.6, 0.28, 0.95)
-	var ancho := maxf(1.0, tam * 0.05)
 	for i in 2:
 		var dx := (float(i) - 1.0) * tam * 0.14
 		var alto := tam * (0.3 + 0.08 * float(i))
-		draw_line(
-			centro + Vector2(dx, tam * 0.18),
-			centro + Vector2(dx + vaiven, tam * 0.18 - alto),
-			color,
-			ancho
-		)
+		puntos.append(centro + Vector2(dx, tam * 0.18))
+		puntos.append(centro + Vector2(dx + vaiven, tam * 0.18 - alto))
 
 
 ## Flor de tallo fino con cuatro pétalos y centro amarillo.
@@ -1082,7 +1313,10 @@ func _dibujar_seto(centro: Vector2, lx: float, ly: float, semilla: int) -> void:
 	draw_circle(centro + Vector2(vaiven - lx * 0.1, -lx * 0.3), lx * 0.13, Color(0.35, 0.6, 0.3, 0.8))
 
 
-## Casa vectorial: pared, tejado y puerta. Se usa cuando el mapa marca "Casa".
+## Casa vectorial de una sola celda (pared, tejado y puerta). Es el respaldo:
+## las casas del mapa se dibujan agrupadas y con volumen en
+## `_dibujar_edificio_banda`; esto queda por si una celda "Casa" llegara
+## suelta sin grupo.
 func _dibujar_casa(centro: Vector2, lx: float, ly: float) -> void:
 	var base := centro + Vector2(0, ly * 0.15)
 	draw_set_transform(base, 0.0, Vector2(1.0, 0.45))
@@ -1103,6 +1337,527 @@ func _dibujar_casa(centro: Vector2, lx: float, ly: float) -> void:
 
 
 # =====================================================================
+# Edificios con volumen (celdas "C" agrupadas)
+# =====================================================================
+
+# Paletas de fachada y tejado: se eligen de forma determinista por edificio.
+const PALETA_MUROS := [
+	Color(0.87, 0.79, 0.63),
+	Color(0.82, 0.68, 0.52),
+	Color(0.76, 0.66, 0.6),
+	Color(0.9, 0.86, 0.74),
+]
+const PALETA_TEJADOS := [
+	Color(0.63, 0.27, 0.2),
+	Color(0.38, 0.42, 0.5),
+	Color(0.55, 0.36, 0.22),
+	Color(0.42, 0.32, 0.28),
+]
+
+
+## Agrupa las celdas "Casa" contiguas (flood-fill en 4 direcciones) y
+## precalcula lo estático de cada edificio: huella, paleta, plantas, alturas y
+## piezas destacadas (puerta y chimenea). Se ejecuta una sola vez.
+func _asegurar_edificios() -> void:
+	if _edificios_listos:
+		return
+	_edificios_listos = true
+	var visitadas := {}
+	for y in Mapas.ALTO:
+		for x in Mapas.ANCHO:
+			var inicio := Vector2i(x, y)
+			if visitadas.has(inicio) or str(Mapas.tipo_en(inicio)["nombre"]) != "Casa":
+				continue
+			# Flood-fill iterativo de la huella del edificio.
+			var grupo: Array = []
+			var cola: Array = [inicio]
+			visitadas[inicio] = true
+			while not cola.is_empty():
+				var c: Vector2i = cola.pop_front()
+				grupo.append(c)
+				for d in [Vector2i.LEFT, Vector2i.RIGHT, Vector2i.UP, Vector2i.DOWN]:
+					var n: Vector2i = c + d
+					if visitadas.has(n) or not _en_tablero(n):
+						continue
+					if str(Mapas.tipo_en(n)["nombre"]) != "Casa":
+						continue
+					visitadas[n] = true
+					cola.append(n)
+			if grupo.is_empty():
+				continue
+			var minimo: Vector2i = grupo[0]
+			var maximo: Vector2i = grupo[0]
+			for c in grupo:
+				minimo.x = mini(minimo.x, c.x)
+				minimo.y = mini(minimo.y, c.y)
+				maximo.x = maxi(maximo.x, c.x)
+				maximo.y = maxi(maximo.y, c.y)
+			var semilla := _hash_celda(minimo)
+			var ancho_x := maximo.x - minimo.x + 1
+			var ancho_y := maximo.y - minimo.y + 1
+			var mayor := maxi(ancho_x, ancho_y)
+			var menor := mini(ancho_x, ancho_y)
+			# 2 plantas en casas pequeñas y 3 en las grandes: con el tejado, la
+			# altura total queda entre 2.5 y 5 lx.
+			var plantas := 2 if mayor <= 2 else 3
+			var conjunto := {}
+			for c in grupo:
+				conjunto[c] = true
+			# Puerta: la celda más adelantada (mayor x + y); siempre tiene sus
+			# dos caras frontales al exterior.
+			var puerta: Vector2i = grupo[0]
+			for c in grupo:
+				if (c.x + c.y > puerta.x + puerta.y
+						or (c.x + c.y == puerta.x + puerta.y and c.x > puerta.x)):
+					puerta = c
+			# Extremos en pantalla de la huella (en celdas): la caja proyectada
+			# se reconstruye en O(1) por frame en vez de recorrer todas las celdas.
+			var min_sx := 0x7fffffff
+			var max_sx := -0x7fffffff
+			var min_sy := 0x7fffffff
+			var max_sy := -0x7fffffff
+			for c in grupo:
+				min_sx = mini(min_sx, c.x - c.y)
+				max_sx = maxi(max_sx, c.x - c.y)
+				min_sy = mini(min_sy, c.x + c.y)
+				max_sy = maxi(max_sy, c.x + c.y)
+			_edificios.append({
+				"celdas": grupo,
+				"conjunto": conjunto,
+				"min": minimo,
+				"max": maximo,
+				"min_sx": min_sx,
+				"max_sx": max_sx,
+				"min_sy": min_sy,
+				"max_sy": max_sy,
+				"semilla": semilla,
+				"plantas": plantas,
+				# Alturas en múltiplos de lx; se multiplican al dibujar.
+				"muro": 0.45 + plantas * 1.0,
+				"tejado": clampf(0.55 + 0.14 * float(menor), 0.7, 1.4),
+				"cumbrera_x": ancho_x >= ancho_y,
+				"color_muro": PALETA_MUROS[semilla % PALETA_MUROS.size()],
+				"color_tejado": PALETA_TEJADOS[(semilla >> 3) % PALETA_TEJADOS.size()],
+				"puerta": puerta,
+				"chimenea": grupo[(semilla >> 5) % grupo.size()],
+				"alfa": 1.0,
+			})
+			var indice_ed := _edificios.size() - 1
+			for c in grupo:
+				_edificio_de[c] = indice_ed
+			# Bandas diagonales de la huella, ya agrupadas y ordenadas de
+			# izquierda a derecha: se reutilizan en cada redibujado.
+			var por_banda := {}
+			for c in grupo:
+				var b: int = c.x + c.y
+				if not por_banda.has(b):
+					por_banda[b] = []
+				(por_banda[b] as Array).append(c)
+			var claves: Array = por_banda.keys()
+			claves.sort()
+			var bandas: Array = []
+			for b in claves:
+				var lista: Array = por_banda[b]
+				lista.sort_custom(_orden_x)
+				bandas.append({
+					"banda": int(b),
+					"celdas": lista,
+					"entidad": {
+						"tipo": "edificio", "indice": indice_ed, "banda": int(b),
+						"celdas": lista, "alfa": 1.0, "_d": float(b) + 1.0,
+					},
+				})
+			_bandas_edificios.append(bandas)
+
+
+## Comparador de celdas por x (se reutiliza al agrupar las bandas).
+func _orden_x(a: Vector2i, b: Vector2i) -> bool:
+	return a.x < b.x
+
+
+## Dibuja la parte de un edificio que cae en una banda diagonal (x + y).
+## Al ser entidades separadas por banda, el jugador se intercala con cada tramo.
+## La geometría de la banda se construye una vez por lx cuantizado y se envía al
+## render en UNA sola llamada (sopa de triángulos con color por vértice).
+func _dibujar_edificio_banda(e: Dictionary, lx: float, origen: Vector2) -> void:
+	var indice := int(e["indice"])
+	var alfa := float(e["alfa"])
+	if indice < 0 or indice >= _edificios.size() or alfa <= 0.01:
+		return
+	var lx_c := _lx_cache(lx)
+	if float(e.get("lx", 0.0)) != lx_c:
+		_construir_sopa_banda(e, lx_c)
+	var colores: PackedColorArray = e["colores"]
+	if alfa < 0.999:
+		# Edificio atenuado porque tapa al jugador: se escala el alfa de la copia
+		# (la sopa original queda intacta para el resto de frames).
+		colores = colores.duplicate()
+		for i in colores.size():
+			var color: Color = colores[i]
+			color.a *= alfa
+			colores[i] = color
+	# La sopa está construida a lx_c y origen cero: se dibuja escalada y
+	# trasladada a la proyección real (la proyección es lineal en lx).
+	draw_set_transform(origen, 0.0, Vector2(lx / lx_c, lx / lx_c))
+	RenderingServer.canvas_item_add_triangle_array(
+		get_canvas_item(), e["indices"], e["puntos"], colores
+	)
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+## Construye (o rehace) la sopa de una banda para un lx cuantizado.
+func _construir_sopa_banda(e: Dictionary, lx: float) -> void:
+	_sopa_puntos.clear()
+	_sopa_colores.clear()
+	_sopa_indices.clear()
+	var ed: Dictionary = _edificios[int(e["indice"])]
+	var ly := _lado_y(lx)
+	var celdas: Array = e["celdas"]
+	# Mismo orden que el dibujo directo: tejado, muros y chimenea.
+	for c in celdas:
+		_dibujar_tejado_celda(ed, c, 1.0, lx, ly, Vector2.ZERO)
+	for c in celdas:
+		_dibujar_muros_celda(ed, c, 1.0, lx, ly, Vector2.ZERO)
+	for c in celdas:
+		if c == ed["chimenea"]:
+			_dibujar_chimenea(ed, c, 1.0, lx, ly, Vector2.ZERO)
+	e["lx"] = lx
+	e["puntos"] = _sopa_puntos.duplicate()
+	e["colores"] = _sopa_colores.duplicate()
+	e["indices"] = _sopa_indices.duplicate()
+
+
+## Añade un triángulo de color plano a la sopa.
+func _sopa_tri(a: Vector2, b: Vector2, c: Vector2, color: Color) -> void:
+	var i := _sopa_puntos.size()
+	_sopa_puntos.append(a)
+	_sopa_puntos.append(b)
+	_sopa_puntos.append(c)
+	_sopa_colores.append(color)
+	_sopa_colores.append(color)
+	_sopa_colores.append(color)
+	_sopa_indices.append(i)
+	_sopa_indices.append(i + 1)
+	_sopa_indices.append(i + 2)
+
+
+## Añade un quad como abanico de dos triángulos (equivale a draw_primitive).
+func _sopa_quad(a: Vector2, b: Vector2, c: Vector2, d: Vector2, color: Color) -> void:
+	_sopa_tri(a, b, c, color)
+	_sopa_tri(a, c, d, color)
+
+
+## Añade un polígono simple triangulado en abanico desde su primer vértice.
+func _sopa_poligono(puntos: PackedVector2Array, color: Color) -> void:
+	for i in range(1, puntos.size() - 1):
+		_sopa_tri(puntos[0], puntos[i], puntos[i + 1], color)
+
+
+## Añade un segmento grueso como quad (equivale a draw_line).
+func _sopa_linea(a: Vector2, b: Vector2, color: Color, ancho: float) -> void:
+	var d := b - a
+	if d.length_squared() < 0.000001:
+		return
+	var n := Vector2(-d.y, d.x).normalized() * (ancho * 0.5)
+	_sopa_quad(a + n, b + n, b - n, a - n, color)
+
+
+## Altura (px) de la superficie del tejado en un punto continuo (u, v) de la
+## huella: rampa desde los aleros hasta la cumbrera.
+func _altura_tejado(ed: Dictionary, u: float, v: float, lx: float) -> float:
+	var minimo: Vector2i = ed["min"]
+	var maximo: Vector2i = ed["max"]
+	var muro := float(ed["muro"]) * lx
+	var alto := float(ed["tejado"]) * lx
+	var t := 0.0
+	if bool(ed["cumbrera_x"]):
+		var medio_y := maxf(0.5, float(maximo.y - minimo.y + 1) * 0.5)
+		t = 1.0 - absf(v - (float(minimo.y) + float(maximo.y + 1)) * 0.5) / medio_y
+	else:
+		var medio_x := maxf(0.5, float(maximo.x - minimo.x + 1) * 0.5)
+		t = 1.0 - absf(u - (float(minimo.x) + float(maximo.x + 1)) * 0.5) / medio_x
+	return muro + alto * clampf(t, 0.0, 1.0)
+
+
+## Punto del edificio en coordenadas de celda continua (u, v) y altura h.
+func _punto_alto(u: float, v: float, h: float, lx: float, ly: float, origen: Vector2) -> Vector2:
+	return _proyectar(u, v, lx, ly, origen) - Vector2(0.0, h)
+
+
+## Superficie del tejado sobre una celda: faldón con filas de tejas y contorno.
+## Se pinta en franjas a lo largo del eje de pendiente: con celdas grandes, el
+## desnivel de una celda entera pliega el quad y la triangulación falla.
+func _dibujar_tejado_celda(
+		ed: Dictionary, c: Vector2i, alfa: float, lx: float, ly: float, origen: Vector2
+) -> void:
+	var base: Color = ed["color_tejado"]
+	var minimo: Vector2i = ed["min"]
+	var maximo: Vector2i = ed["max"]
+	var cumbrera_x := bool(ed["cumbrera_x"])
+	# El faldón que mira al espectador recibe más luz que el de atrás.
+	var medio := 0.0
+	var pos := 0.0
+	if cumbrera_x:
+		medio = (float(minimo.y) + float(maximo.y + 1)) * 0.5
+		pos = float(c.y) + 0.5
+	else:
+		medio = (float(minimo.x) + float(maximo.x + 1)) * 0.5
+		pos = float(c.x) + 0.5
+	var color := base.lightened(0.12) if pos >= medio else base.darkened(0.12)
+	color.a = alfa
+	var alto_tejado := float(ed["tejado"]) * lx
+	var segmentos := maxi(1, ceili(alto_tejado / maxf(1.0, ly * 0.75)))
+	for i in segmentos:
+		var ta := float(i) / float(segmentos)
+		var tb := float(i + 1) / float(segmentos)
+		if cumbrera_x:
+			var va := float(c.y) + ta
+			var vb := float(c.y) + tb
+			var ha := _altura_tejado(ed, float(c.x), va, lx)
+			var hb := _altura_tejado(ed, float(c.x), vb, lx)
+			# Quad en abanico (como draw_primitive): con quads casi planos la
+			# triangulación de draw_colored_polygon falla y aquí no hace falta.
+			_sopa_quad(
+				_punto_alto(float(c.x), va, ha, lx, ly, origen),
+				_punto_alto(float(c.x + 1), va, ha, lx, ly, origen),
+				_punto_alto(float(c.x + 1), vb, hb, lx, ly, origen),
+				_punto_alto(float(c.x), vb, hb, lx, ly, origen),
+				color
+			)
+		else:
+			var ua := float(c.x) + ta
+			var ub := float(c.x) + tb
+			var ha := _altura_tejado(ed, ua, float(c.y), lx)
+			var hb := _altura_tejado(ed, ub, float(c.y), lx)
+			_sopa_quad(
+				_punto_alto(ua, float(c.y), ha, lx, ly, origen),
+				_punto_alto(ua, float(c.y + 1), ha, lx, ly, origen),
+				_punto_alto(ub, float(c.y + 1), hb, lx, ly, origen),
+				_punto_alto(ub, float(c.y), hb, lx, ly, origen),
+				color
+			)
+	# Filas de tejas: líneas paralelas a la cumbrera.
+	var color_teja := base.darkened(0.35)
+	color_teja.a = alfa * 0.5
+	var tejas := PackedVector2Array()
+	for t in [0.34, 0.67]:
+		if cumbrera_x:
+			var v: float = float(c.y) + float(t)
+			var hv := _altura_tejado(ed, float(c.x), v, lx)
+			tejas.append(_punto_alto(float(c.x), v, hv, lx, ly, origen))
+			tejas.append(_punto_alto(float(c.x + 1), v, hv, lx, ly, origen))
+		else:
+			var u: float = float(c.x) + float(t)
+			var hu := _altura_tejado(ed, u, float(c.y), lx)
+			tejas.append(_punto_alto(u, float(c.y), hu, lx, ly, origen))
+			tejas.append(_punto_alto(u, float(c.y + 1), hu, lx, ly, origen))
+	var ancho_teja := maxf(1.0, lx * 0.02)
+	for i in range(0, tejas.size(), 2):
+		_sopa_linea(tejas[i], tejas[i + 1], color_teja, ancho_teja)
+	# Contorno de la celda: es una polilínea, puede plegarse sin problema.
+	var p00 := _punto_alto(float(c.x), float(c.y), _altura_tejado(ed, float(c.x), float(c.y), lx), lx, ly, origen)
+	var p10 := _punto_alto(float(c.x + 1), float(c.y), _altura_tejado(ed, float(c.x + 1), float(c.y), lx), lx, ly, origen)
+	var p11 := _punto_alto(float(c.x + 1), float(c.y + 1), _altura_tejado(ed, float(c.x + 1), float(c.y + 1), lx), lx, ly, origen)
+	var p01 := _punto_alto(float(c.x), float(c.y + 1), _altura_tejado(ed, float(c.x), float(c.y + 1), lx), lx, ly, origen)
+	var borde := base.darkened(0.45)
+	borde.a = alfa * 0.55
+	var contorno := PackedVector2Array([p00, p10, p11, p01, p00])
+	for i in 4:
+		_sopa_linea(contorno[i], contorno[i + 1], borde, 1.0)
+
+
+## Muros exteriores de una celda: las dos caras que miran al espectador (+x y
+## +y) si su vecino no pertenece al edificio.
+func _dibujar_muros_celda(
+		ed: Dictionary, c: Vector2i, alfa: float, lx: float, ly: float, origen: Vector2
+) -> void:
+	var conjunto: Dictionary = ed["conjunto"]
+	if not conjunto.has(c + Vector2i.RIGHT):
+		_dibujar_cara_edificio(ed, c, Vector2i.RIGHT, alfa, lx, ly, origen)
+	if not conjunto.has(c + Vector2i.DOWN):
+		_dibujar_cara_edificio(ed, c, Vector2i.DOWN, alfa, lx, ly, origen)
+
+
+## Una cara exterior del edificio: pared hasta el tejado, zócalo, alero,
+## ventanas por planta y puerta en la celda elegida.
+func _dibujar_cara_edificio(
+		ed: Dictionary, c: Vector2i, dir: Vector2i, alfa: float,
+		lx: float, ly: float, origen: Vector2
+) -> void:
+	# Esquinas inferiores de la cara sobre el suelo.
+	var a_pie: Vector2
+	var b_pie: Vector2
+	if dir == Vector2i.RIGHT:
+		a_pie = _proyectar(float(c.x + 1), float(c.y), lx, ly, origen)
+		b_pie = _proyectar(float(c.x + 1), float(c.y + 1), lx, ly, origen)
+	else:
+		a_pie = _proyectar(float(c.x), float(c.y + 1), lx, ly, origen)
+		b_pie = _proyectar(float(c.x + 1), float(c.y + 1), lx, ly, origen)
+	# Contorno de la pared: base y perfil superior (alero o hastial).
+	var perfil := _perfil_cara(ed, c, dir, lx)
+	var pared := PackedVector2Array([a_pie, b_pie])
+	for i in range(perfil.size() - 1, -1, -1):
+		var t: float = perfil[i].x
+		var h: float = perfil[i].y
+		pared.append(a_pie.lerp(b_pie, t) - Vector2(0.0, h))
+	var base: Color = ed["color_muro"]
+	var color := base.lightened(0.06) if dir == Vector2i.RIGHT else base.darkened(0.1)
+	color.a = alfa
+	_sopa_poligono(pared, color)
+	# Zócalo de piedra en la base.
+	var alto_zocalo := lx * 0.16
+	_sopa_quad(
+		a_pie, b_pie,
+		b_pie - Vector2(0, alto_zocalo), a_pie - Vector2(0, alto_zocalo),
+		Color(0.44, 0.42, 0.4, alfa)
+	)
+	# Alero: remate oscuro en el borde superior.
+	var color_alero: Color = ed["color_tejado"]
+	color_alero = color_alero.darkened(0.35)
+	color_alero.a = alfa
+	var ancho_alero := maxf(1.5, lx * 0.035)
+	for i in range(perfil.size() - 1):
+		_sopa_linea(
+			a_pie.lerp(b_pie, perfil[i].x) - Vector2(0, perfil[i].y),
+			a_pie.lerp(b_pie, perfil[i + 1].x) - Vector2(0, perfil[i + 1].y),
+			color_alero, ancho_alero
+		)
+	# Fachada: una ventana por planta y puerta en la celda elegida.
+	var es_puerta: bool = c == ed["puerta"] and dir == Vector2i.DOWN
+	var plantas := int(ed["plantas"])
+	for planta in plantas:
+		var z0 := lx * (0.24 + float(planta) * 1.0)
+		if planta == 0 and es_puerta:
+			# Puerta de una planta casi entera; sin ventana encima para no
+			# solaparse con el dintel.
+			_detalle_fachada(
+				a_pie, b_pie, 0.36, 0.64, 0.0, lx * 0.76, Color(0.32, 0.22, 0.16, alfa), true
+			)
+			continue
+		_detalle_fachada(
+			a_pie, b_pie, 0.3, 0.7, z0, z0 + lx * 0.46, Color(0.2, 0.24, 0.3, alfa), false
+		)
+
+
+## Muestras (t, altura) del borde superior de una cara: extremos y, si la
+## cumbrera lo cruza, su pico.
+func _perfil_cara(ed: Dictionary, c: Vector2i, dir: Vector2i, lx: float) -> Array:
+	var u0 := float(c.x) + (1.0 if dir == Vector2i.RIGHT else 0.0)
+	var v0 := float(c.y) + (1.0 if dir == Vector2i.DOWN else 0.0)
+	var du := 0.0 if dir == Vector2i.RIGHT else 1.0
+	var dv := 1.0 if dir == Vector2i.RIGHT else 0.0
+	var minimo: Vector2i = ed["min"]
+	var maximo: Vector2i = ed["max"]
+	var muestras: Array = [0.0, 1.0]
+	# Coordenada de la cumbrera en el eje que recorre este borde.
+	var t_cresta := -1.0
+	if bool(ed["cumbrera_x"]) and dv > 0.0:
+		t_cresta = (float(minimo.y) + float(maximo.y + 1)) * 0.5 - v0
+	elif not bool(ed["cumbrera_x"]) and du > 0.0:
+		t_cresta = (float(minimo.x) + float(maximo.x + 1)) * 0.5 - u0
+	if t_cresta > 0.0 and t_cresta < 1.0:
+		muestras.append(t_cresta)
+	muestras.sort()
+	var perfil: Array = []
+	for t in muestras:
+		perfil.append(Vector2(t, _altura_tejado(ed, u0 + du * t, v0 + dv * t, lx)))
+	return perfil
+
+
+## Rectángulo de fachada (ventana o puerta) en coordenadas de la cara: u a lo
+## largo del borde inferior y z de altura sobre el suelo. Barato a propósito:
+## relleno y una sola línea de remate (las fachadas se repiten por todo el mapa).
+func _detalle_fachada(
+		a_pie: Vector2, b_pie: Vector2, u0: float, u1: float,
+		z0: float, z1: float, color: Color, puerta: bool
+) -> void:
+	var p00 := a_pie.lerp(b_pie, u0) - Vector2(0, z0)
+	var p10 := a_pie.lerp(b_pie, u1) - Vector2(0, z0)
+	var p11 := a_pie.lerp(b_pie, u1) - Vector2(0, z1)
+	var p01 := a_pie.lerp(b_pie, u0) - Vector2(0, z1)
+	_sopa_quad(p00, p10, p11, p01, color)
+	# Remate claro: alféizar en las ventanas, dintel en la puerta.
+	var marco := Color(0.95, 0.9, 0.8, color.a * 0.8)
+	if puerta:
+		_sopa_linea(p01, p11, marco, 1.5)
+		_sopa_linea(p00.lerp(p11, 0.5), p10.lerp(p11, 0.5), marco, 1.0)
+	else:
+		_sopa_linea(p00, p10, marco, 1.0)
+		_sopa_linea(p00.lerp(p01, 0.5), p10.lerp(p11, 0.5), marco, 1.0)
+
+
+## Chimenea de ladrillo sobre la celda elegida: prisma con dos caras y tapa.
+func _dibujar_chimenea(
+		ed: Dictionary, c: Vector2i, alfa: float, lx: float, ly: float, origen: Vector2
+) -> void:
+	var centro := _centro_celda(c, lx, ly, origen)
+	var alto_roof := _altura_tejado(ed, float(c.x) + 0.5, float(c.y) + 0.5, lx)
+	var base := centro - Vector2(0, alto_roof)
+	var ancho := lx * 0.2
+	var alto := lx * 0.5
+	var color := Color(0.55, 0.32, 0.26, alfa)
+	var color_oscuro := Color(0.4, 0.22, 0.18, alfa)
+	var color_tapa := Color(0.28, 0.24, 0.22, alfa)
+	# Cara derecha del prisma.
+	_sopa_quad(
+		base + Vector2(ancho * 0.5, 0),
+		base + Vector2(0, ancho * 0.25),
+		base + Vector2(0, ancho * 0.25 - alto),
+		base + Vector2(ancho * 0.5, -alto),
+		color
+	)
+	# Cara izquierda.
+	_sopa_quad(
+		base + Vector2(0, ancho * 0.25),
+		base + Vector2(-ancho * 0.5, 0),
+		base + Vector2(-ancho * 0.5, -alto),
+		base + Vector2(0, ancho * 0.25 - alto),
+		color_oscuro
+	)
+	# Tapa romboidal.
+	_sopa_quad(
+		base + Vector2(0, -ancho * 0.25 - alto),
+		base + Vector2(ancho * 0.5, -alto),
+		base + Vector2(0, ancho * 0.25 - alto),
+		base + Vector2(-ancho * 0.5, -alto),
+		color_tapa
+	)
+
+
+## Alfa del edificio: si el jugador queda dentro de la caja proyectada del
+## tejado/fachada y el edificio se dibuja después que él (lo tapa), baja a 0.35
+## para no perderlo de vista. La transición es suave para que no parpadee.
+func _alfa_edificio(ed: Dictionary, lx: float, ly: float, origen: Vector2) -> float:
+	var objetivo := 1.0
+	var pj := _centro_jugador() + Vector2(0.5, 0.5)
+	var maximo: Vector2i = ed["max"]
+	if pj.x + pj.y < float(maximo.x + maximo.y + 1):
+		if _caja_edificio(ed, lx, ly, origen).has_point(_proyectar(pj.x, pj.y, lx, ly, origen)):
+			objetivo = 0.35
+	var actual := lerpf(float(ed["alfa"]), objetivo, 0.22)
+	ed["alfa"] = actual
+	return actual
+
+
+## Caja en pantalla que ocupa el edificio: huella a ras de suelo más la altura
+## del tejado hacia arriba. Los extremos de la huella están precalculados, así
+## que cuesta O(1) por edificio y frame.
+func _caja_edificio(ed: Dictionary, lx: float, ly: float, origen: Vector2) -> Rect2:
+	var alto := (float(ed["muro"]) + float(ed["tejado"])) * lx
+	var hx := lx * 0.5
+	var hy := ly * 0.5
+	var minimo := Vector2(
+		origen.x + (float(ed["min_sx"]) - 1.0) * hx,
+		origen.y + float(ed["min_sy"]) * hy - alto
+	)
+	var maximo := Vector2(
+		origen.x + (float(ed["max_sx"]) + 1.0) * hx,
+		origen.y + (float(ed["max_sy"]) + 2.0) * hy
+	)
+	return Rect2(minimo, maximo - minimo)
+
+
+# =====================================================================
 # Personajes (siempre en pie, sin cizallar)
 # =====================================================================
 
@@ -1113,14 +1868,15 @@ func _dibujar_jugador(fuente: Font, lx: float, ly: float, origen: Vector2) -> vo
 		return
 	# El sprite se apoya en la celda (pies en el centro del rombo) y crece hacia
 	# arriba; la sombra va a sus pies, un poco por delante.
-	_dibujar_sombra(centro + Vector2(0, ly * 0.3), lx, 0.3)
+	_dibujar_sombra(centro + Vector2(0, ly * 0.3), lx, 0.22)
+	var alto := _tam_sprite(lx, ESCALA_JUGADOR)
 	if _tex_jugador:
 		var region := Rect2(
 			_frame * TAM_JUGADOR, _dir_jugador * TAM_JUGADOR, TAM_JUGADOR, TAM_JUGADOR
 		)
-		draw_texture_rect_region(_tex_jugador, _rect_en_pie(centro, lx, ESCALA_JUGADOR), region)
+		draw_texture_rect_region(_tex_jugador, _rect_en_pie_px(centro, alto), region)
 	else:
-		draw_circle(centro - Vector2(0, lx * ESCALA_JUGADOR * 0.55), lx * 0.3, COLOR_JUGADOR)
+		draw_circle(centro - Vector2(0, alto * 0.55), lx * 0.3, COLOR_JUGADOR)
 		draw_string(
 			fuente,
 			centro + Vector2(-lx * 0.5, lx * 0.05),
@@ -1146,7 +1902,8 @@ func _dibujar_enemigo(
 	var tex: Texture2D = null
 	if not _tex_enemigos.is_empty():
 		tex = _tex_enemigos[indice % _tex_enemigos.size()]
-	_dibujar_sombra(centro + Vector2(0, ly * 0.3), lx, 0.24)
+	_dibujar_sombra(centro + Vector2(0, ly * 0.3), lx, 0.18)
+	var alto := _tam_sprite(lx, ESCALA_MONSTRUO)
 	if tex:
 		var region := Rect2(
 			int(_frame_enemigos.get(indice, 1)) * TAM_MONSTRUO,
@@ -1154,9 +1911,9 @@ func _dibujar_enemigo(
 			TAM_MONSTRUO,
 			TAM_MONSTRUO
 		)
-		draw_texture_rect_region(tex, _rect_en_pie(centro, lx, ESCALA_MONSTRUO), region)
+		draw_texture_rect_region(tex, _rect_en_pie_px(centro, alto), region)
 	else:
-		draw_circle(centro - Vector2(0, lx * ESCALA_MONSTRUO * 0.55), lx * 0.28, COLOR_ENEMIGO)
+		draw_circle(centro - Vector2(0, alto * 0.55), lx * 0.28, COLOR_ENEMIGO)
 		draw_string(
 			fuente,
 			centro + Vector2(-lx * 0.5, lx * 0.05),
@@ -1171,7 +1928,7 @@ func _dibujar_enemigo(
 	var ancho_barra := lx * 0.8
 	var alto_barra := maxf(2.0, lx * 0.09)
 	var barra := Rect2(
-		centro + Vector2(-ancho_barra * 0.5, -lx * ESCALA_MONSTRUO - alto_barra - lx * 0.06),
+		centro + Vector2(-ancho_barra * 0.5, -alto - alto_barra - lx * 0.06),
 		Vector2(ancho_barra, alto_barra)
 	)
 	draw_rect(barra, Color(0.23, 0.11, 0.11))
@@ -1185,7 +1942,7 @@ func _dibujar_npc(npc: Dictionary, fuente: Font, lx: float, ly: float, origen: V
 	var centro := _proyectar(pos.x, pos.y, lx, ly, origen)
 	if not _visible(centro, lx):
 		return
-	_dibujar_sombra(centro + Vector2(0, ly * 0.3), lx)
+	_dibujar_sombra(centro + Vector2(0, ly * 0.3), lx, 0.15)
 	var tex := _textura_npc(str(npc.get("archivo", "")))
 	if tex:
 		# Misma hoja 3x4 que jugador y monstruos: fila 0 = frente. El ciclo de
@@ -1195,7 +1952,7 @@ func _dibujar_npc(npc: Dictionary, fuente: Font, lx: float, ly: float, origen: V
 		var fase := float((celda.x * 7 + celda.y * 13) & 1023)
 		var frame := int(_tiempo * VELOCIDAD_ANIM_NPC + fase) % FRAMES
 		var region := Rect2(frame * TAM_MONSTRUO, 0, TAM_MONSTRUO, TAM_MONSTRUO)
-		draw_texture_rect_region(tex, _rect_en_pie(centro, lx, ESCALA_NPC), region)
+		draw_texture_rect_region(tex, _rect_en_pie_px(centro, _tam_sprite(lx, ESCALA_NPC)), region)
 		return
 	var color := Color(str(npc.get("color", "#e6c86e")))
 	var r := lx * 0.24
@@ -1232,6 +1989,11 @@ func _textura_npc(ruta: String) -> Texture2D:
 func _preparar_cache(lx: float) -> void:
 	if zoom_forzado > 0.0:
 		return
+	# Mientras la rueda se sigue moviendo se conserva el caché anterior (se
+	# dibuja estirado y alineado): reconstruirlo en cada muesca sería carísimo.
+	if _zoom_pendiente > 0.0:
+		return
+	lx = _lx_cache(lx)
 	if _cache != null and absf(_cache_lx - lx) < 0.01:
 		return
 	_cache_listo = false
@@ -1257,9 +2019,6 @@ func _preparar_cache(lx: float) -> void:
 	hijo.mostrar_minimapa = false
 	_cache.add_child(hijo)
 	hijo.size = Vector2(ancho, alto)
-	# El caché dibuja el mapa centrado en su viewport: guardamos su origen para
-	# restarlo al dibujar la textura en el tablero principal.
-	_cache_desfase = hijo._origen()
 	_cache_lx = lx
 	var cache_ref := _cache
 	# El SubViewport se renderiza en este frame; damos margen antes de usarlo.
@@ -1267,6 +2026,24 @@ func _preparar_cache(lx: float) -> void:
 		if _cache == cache_ref:
 			_cache_listo = true
 			queue_redraw()
+	)
+
+
+## Ancho de celda cuantizado a múltiplos de 4 px: dos muescas de rueda que
+## cambian lx menos que eso reutilizan el mismo caché del suelo.
+func _lx_cache(lx: float) -> float:
+	return maxf(1.0, roundf(lx / 4.0) * 4.0)
+
+
+## Rectángulo donde cae el mapa completo con el zoom actual. El caché puede
+## haberse rasterizado con otro lx cuantizado: estirar su textura a esta caja
+## mantiene el suelo alineado con la proyección mientras llega el nuevo caché.
+func _rect_cache(lx: float, origen: Vector2) -> Rect2:
+	var w := float(Mapas.ANCHO)
+	var h := float(Mapas.ALTO)
+	return Rect2(
+		origen - Vector2(h * lx * 0.5, 0.0),
+		Vector2((w + h) * lx * 0.5, (w + h) * lx * 0.25)
 	)
 
 
@@ -1456,6 +2233,18 @@ func _rect_en_pie(centro: Vector2, lx: float, escala: float) -> Rect2:
 	return Rect2(centro - Vector2(tam * 0.5, tam * 0.92), Vector2(tam, tam))
 
 
+## Igual que _rect_en_pie pero con el tamaño ya en píxeles.
+func _rect_en_pie_px(centro: Vector2, tam: float) -> Rect2:
+	return Rect2(centro - Vector2(tam * 0.5, tam * 0.92), Vector2(tam, tam))
+
+
+## Tamaño en píxeles del sprite de un personaje: múltiplo entero del arte de
+## 32 px (pasos) para que el escalado nearest no tiemble entre cuadros ni zooms.
+func _tam_sprite(lx: float, escala: float) -> float:
+	var pasos := maxi(1, roundi(lx * escala / float(TAM_JUGADOR)))
+	return float(pasos * TAM_JUGADOR)
+
+
 ## Hash estable por celda: la variación del terreno no cambia entre redibujados.
 func _hash_celda(c: Vector2i) -> int:
 	return ((c.x * 73856093) ^ (c.y * 19349663)) & 0x7fffffff
@@ -1471,6 +2260,13 @@ func _gui_input(event: InputEvent) -> void:
 		if c.x >= 0:
 			celda_hover.emit(c)
 	elif event is InputEventMouseButton:
+		if event.button_index == MOUSE_BUTTON_WHEEL_UP or event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+			if event.pressed:
+				# Rueda arriba acerca (menos celdas visibles), abajo aleja.
+				var paso := -1.0 if event.button_index == MOUSE_BUTTON_WHEEL_UP else 1.0
+				_cambiar_zoom(paso)
+				accept_event()
+			return
 		if event.button_index == MOUSE_BUTTON_LEFT and not event.pressed:
 			celda_soltada.emit()
 			return
@@ -1483,6 +2279,15 @@ func _gui_input(event: InputEvent) -> void:
 			celda_clicada.emit(c)
 		elif event.button_index == MOUSE_BUTTON_RIGHT:
 			celda_clicada_derecha.emit(c)
+
+
+## Ajusta el zoom de exploración en pasos de una celda visible (14-24). El
+## caché del suelo no se rehace en cada muesca: espera a que la rueda pare
+## (ZOOM_ESPERA) y entonces lo reconstruye a un lx cuantizado.
+func _cambiar_zoom(paso: float) -> void:
+	celdas_visibles = clampf(celdas_visibles + paso, CELDAS_VISIBLES_MIN, CELDAS_VISIBLES_MAX)
+	_zoom_pendiente = ZOOM_ESPERA
+	queue_redraw()
 
 
 ## Celda bajo un punto del Control: inversa de la proyección isométrica.
