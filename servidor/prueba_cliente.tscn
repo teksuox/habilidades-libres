@@ -1,0 +1,6 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://servidor/prueba_cliente.gd" id="1_prueba"]
+
+[node name="PruebaCliente" type="Node"]
+script = ExtResource("1_prueba")
