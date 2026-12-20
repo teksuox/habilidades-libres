@@ -35,10 +35,10 @@ const COLOR_REJILLA := Color(0.067, 0.078, 0.102, 0.55)
 # --- Cámara de seguimiento ---
 # Con la cámara activa se ven ~24 celdas de ancho. El tamaño de celda no
 # depende del tamaño del mundo: el mapa puede crecer sin cambiar el zoom.
-const CELDAS_VISIBLES := 24.0
+const CELDAS_VISIBLES := 22.0
 # Ancho del rombo de celda con la cámara activa (el alto siempre es la mitad).
 # Un mínimo bajo deja las casillas pequeñas incluso en ventanas estrechas.
-const CELDA_ANCHA_MIN := 30.0
+const CELDA_ANCHA_MIN := 40.0
 const CELDA_ANCHA_MAX := 72.0
 # Aspecto isométrico 2:1: alto = ancho * RELACION_ISO.
 const RELACION_ISO := 0.5
@@ -74,8 +74,8 @@ const TAM_JUGADOR := 32
 const TAM_MONSTRUO := 32
 # Tamaño de los personajes respecto al ancho de celda (lx): el jugador ocupa
 # claramente más de una casilla y los monstruos algo menos, al estilo Wakfu.
-const ESCALA_JUGADOR := 1.8
-const ESCALA_MONSTRUO := 1.4
+const ESCALA_JUGADOR := 2.1
+const ESCALA_MONSTRUO := 1.6
 # Los NPC del pueblo ocupan algo menos que el jugador para que la plaza respire.
 const ESCALA_NPC := 1.35
 # Velocidad del ciclo de caminata (fotogramas por segundo) de los NPC quietos.
