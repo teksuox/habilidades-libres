@@ -10,6 +10,7 @@ const Aptitudes = preload("res://scripts/aptitudes.gd")
 const Progresion = preload("res://scripts/progresion.gd")
 const Personajes = preload("res://scripts/personajes.gd")
 const Configuracion = preload("res://scripts/configuracion.gd")
+const Npcs = preload("res://scripts/npcs.gd")
 
 const MIN_HABILIDADES := 2
 ## Velocidad de exploración en celdas por segundo (el deslizador del pueblo la ajusta).
@@ -18,6 +19,27 @@ const VELOCIDAD_CELDAS := 4.0
 const VELOCIDAD_ERRANTE := 1.6
 # Marco 9-patch opcional para el panel lateral (se ignora si falta el asset).
 const RUTA_MARCO_PANEL := "res://assets/fantasy-ui-borders/PNG/Default/Border/panel-border-001.png"
+
+## Identidad de las zonas del mundo: id -> nombre propio inventado.
+## El reparto por cuadrantes lo hace `_zona_en` con Mapas.ANCHO/ALTO.
+const NOMBRES_ZONA := {
+	"ciudad": "Ciudad de Amara",
+	"bosque": "Bosque de Musgo",
+	"desierto": "Dunas Ardientes",
+	"pantano": "Ciénaga Gris",
+	"nieve": "Cumbres Heladas",
+}
+
+## Enemigos temáticos por zona: nombre, vida, daño, alcance y movimiento.
+## Ojo: el primer spawn de ENEMIGOS_INICIO cae en el bosque y la prueba de humo
+## comprueba 45 - 15 = 30 de vida tras Chispa, así que el lobo conserva 45.
+const TIPOS_ENEMIGO := {
+	"ciudad": {"nombre": "Muñeco de entrenamiento", "hp": 45, "danio": 6, "alcance": 3, "movimiento": 2},
+	"bosque": {"nombre": "Lobo de musgo", "hp": 45, "danio": 6, "alcance": 2, "movimiento": 3},
+	"desierto": {"nombre": "Gólem de arena", "hp": 60, "danio": 8, "alcance": 2, "movimiento": 1},
+	"pantano": {"nombre": "Sapo de ciénaga", "hp": 40, "danio": 5, "alcance": 3, "movimiento": 2},
+	"nieve": {"nombre": "Yeti de las cumbres", "hp": 55, "danio": 9, "alcance": 2, "movimiento": 2},
+}
 
 # --- Selección / páginas de personaje ---
 var paginas: Array = []
@@ -51,6 +73,7 @@ var hover := Vector2i(-1, -1)
 
 # --- Pueblo / exploración ---
 var raiz_pueblo: Control
+var raiz_dialogo: Control
 var mundo_pos := Vector2i.ZERO
 var mundo_enemigos: Array = []
 var mundo_npcs: Array = []
@@ -70,6 +93,15 @@ var _enemigos_camino: Dictionary = {}
 var _enemigos_espera: Dictionary = {}
 var _destino := Vector2i(-1, -1)
 var _raton_presionado := false
+## Última celda lógica que conoce el movimiento. Si `mundo_pos` difiere es que
+## alguien lo cambió desde fuera (prueba, teletransporte, reinicio) y hay que
+## resincronizar la posición visual; el movimiento normal la mantiene al día.
+var _celda_logica_vista := Vector2i.ZERO
+## Zona actual del jugador (id de NOMBRES_ZONA) para el HUD y el registro.
+var _zona_actual := ""
+## Vida conservada entre combates; -1 = sin heridas (empieza con la máxima).
+## La Sanadora del pueblo la restaura.
+var vida_guardada := -1
 ## Velocidad de desplazamiento en celdas/segundo (deslizador del pueblo).
 var velocidad_celdas := VELOCIDAD_CELDAS
 
@@ -102,17 +134,25 @@ func _process(delta: float) -> void:
 	if _raton_presionado and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
 		_raton_presionado = false
 
+	# Solo un cambio externo de `mundo_pos` resincroniza la posición visual.
+	# El movimiento normal actualiza `_celda_logica_vista` al pisar cada celda,
+	# así que una parada a mitad de camino conserva su posición continua.
+	if mundo_pos != _celda_logica_vista:
+		_pos_continua = Vector2(mundo_pos)
+		_celda_logica_vista = mundo_pos
+		_destino = Vector2i(-1, -1)
+		_camino = []
+		_recalcular_pendiente = false
+
 	if _destino.x >= 0:
 		_mover_jugador_continuo(delta)
-	elif _pos_continua != Vector2(mundo_pos):
-		# Alguien movió `mundo_pos` desde fuera: resincroniza la posición visual.
-		_pos_continua = Vector2(mundo_pos)
 
 	# La cámara del tablero sigue la posición continua, no la casilla.
 	tablero.jugador_visual = _pos_continua
 
 	_actualizar_enemigos_errantes(delta)
 	tablero.enemigos_visuales = _enemigos_visual
+	_comprobar_zona()
 
 
 # =====================================================================
@@ -188,13 +228,17 @@ func _on_apariencia_elegida(id: String) -> void:
 
 
 func _ir_a_build() -> void:
-	_descartar_combate()
-	_descartar_pueblo()
+	_cerrar_dialogo()
 	_descartar_creacion()
 	_construir_seleccion()
 
 
+func _cerrar_build() -> void:
+	_descartar_seleccion()
+
+
 func _ir_a_creacion() -> void:
+	_cerrar_dialogo()
 	_descartar_combate()
 	_descartar_pueblo()
 	_descartar_seleccion()
@@ -241,18 +285,33 @@ func _construir_seleccion() -> void:
 	raiz_seleccion.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	add_child(raiz_seleccion)
 
+	# Velo oscuro: la caja se abre encima del mundo sin sustituirlo.
+	var velo := ColorRect.new()
+	velo.color = Color(0, 0, 0, 0.55)
+	velo.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	velo.mouse_filter = Control.MOUSE_FILTER_STOP
+	raiz_seleccion.add_child(velo)
+
+	var centro := CenterContainer.new()
+	centro.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	raiz_seleccion.add_child(centro)
+
+	var caja := PanelContainer.new()
+	caja.custom_minimum_size = Vector2(1100, 700)
+	caja.add_theme_stylebox_override("panel", _estilo_caja())
+	centro.add_child(caja)
+
 	var margen := MarginContainer.new()
-	margen.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	for lado in ["margin_left", "margin_right", "margin_top", "margin_bottom"]:
-		margen.add_theme_constant_override(lado, 24)
-	raiz_seleccion.add_child(margen)
+		margen.add_theme_constant_override(lado, 18)
+	caja.add_child(margen)
 
 	var columna := VBoxContainer.new()
 	columna.add_theme_constant_override("separation", 10)
 	margen.add_child(columna)
 
 	var titulo := Label.new()
-	titulo.text = "Crea tu personaje: sin clases ni profesiones"
+	titulo.text = "Habilidades y aptitudes"
 	titulo.add_theme_font_size_override("font_size", 24)
 	columna.add_child(titulo)
 
@@ -378,8 +437,8 @@ func _construir_seleccion() -> void:
 	pie.add_child(limpiar)
 
 	boton_comenzar = Button.new()
-	boton_comenzar.text = "Ir al pueblo ▶"
-	boton_comenzar.pressed.connect(_ir_a_pueblo)
+	boton_comenzar.text = "Cerrar"
+	boton_comenzar.pressed.connect(_cerrar_build)
 	pie.add_child(boton_comenzar)
 
 	_actualizar_puntos()
@@ -501,8 +560,6 @@ func _actualizar_puntos() -> void:
 		var elegido := habilidades.has(id)
 		boton.disabled = not elegido and habilidades.size() >= _ranuras()
 	_actualizar_aptitudes()
-	if boton_comenzar:
-		boton_comenzar.disabled = habilidades.size() < MIN_HABILIDADES
 	_actualizar_sinergias()
 
 
@@ -633,6 +690,9 @@ func _iniciar_combate_con(indice: int) -> void:
 			combate_indices.append(i)
 
 	var vida := int(Configuracion.STATS_BASE["hp"]) + _apt("vida") * int(Aptitudes.por_id("vida")["valor"])
+	# Conserva las heridas del combate anterior (la Sanadora del pueblo cura).
+	if vida_guardada >= 0:
+		vida = clampi(vida_guardada, 1, vida)
 	var pa_max := int(Configuracion.STATS_BASE["pa"]) + _apt("pa")
 	var pm_max := int(Configuracion.STATS_BASE["pm"]) + _apt("pm")
 	var maestrias_combate := {}
@@ -690,6 +750,7 @@ func _iniciar_combate_con(indice: int) -> void:
 	_construir_combate()
 	for s in sinergias:
 		_log("[color=#d8b94a]Sinergia:[/color] %s (%s)." % [str(s["nombre"]), str(s["desc"])])
+	_log("[color=#d8b94a]%s:[/color] combate contra %s." % [_nombre_zona(mundo_pos), str(objetivo["nombre"])])
 	_log("[color=#8fb7ff]Ronda 1:[/color] tu turno. Elige un hechizo o haz clic en una casilla azul para moverte.")
 
 
@@ -719,6 +780,7 @@ func _volver_a_seleccion() -> void:
 # =====================================================================
 
 func _ir_a_pueblo() -> void:
+	_cerrar_dialogo()
 	_descartar_combate()
 	_descartar_creacion()
 	_descartar_seleccion()
@@ -731,10 +793,31 @@ func _ir_a_pueblo() -> void:
 func _reiniciar_mundo() -> void:
 	mundo_enemigos = []
 	mundo_pos = Mapas.JUGADOR_INICIO
-	mundo_npcs = [
-		{"nombre": "Maestro de habilidades", "pos": Vector2i(30, 24), "tipo": "habilidades"},
-	]
+	_zona_actual = ""
+	# Roster de NPCs (un maestro por escuela + Maestro de habilidades) en la plaza.
+	var ocupadas := Mapas.celdas_bloqueadas()
+	ocupadas[Mapas.JUGADOR_INICIO] = true
+	mundo_npcs = Npcs.colocar_en_plaza(ocupadas)
+	for npc in mundo_npcs:
+		ocupadas[npc["pos"]] = true
+	# Extras: Sanadora y Guía en el primer hueco libre.
+	var sanadora := {"nombre": "Sanadora", "tipo": "sanadora"}
+	sanadora["pos"] = _hueco_cercano(Mapas.JUGADOR_INICIO, ocupadas)
+	ocupadas[sanadora["pos"]] = true
+	mundo_npcs.append(sanadora)
+	var guia := {
+		"nombre": "Guía",
+		"tipo": "guia",
+		"mensaje": "Leyenda de la isla: NO %s · NE %s · SO %s · SE %s · Centro %s." % [
+			NOMBRES_ZONA["bosque"], NOMBRES_ZONA["desierto"], NOMBRES_ZONA["pantano"],
+			NOMBRES_ZONA["nieve"], NOMBRES_ZONA["ciudad"],
+		],
+	}
+	guia["pos"] = _hueco_cercano(Mapas.JUGADOR_INICIO, ocupadas)
+	ocupadas[guia["pos"]] = true
+	mundo_npcs.append(guia)
 	_pos_continua = Vector2(mundo_pos)
+	_celda_logica_vista = mundo_pos
 	_camino = []
 	_recalcular_pendiente = false
 	_destino = Vector2i(-1, -1)
@@ -745,14 +828,19 @@ func _reiniciar_mundo() -> void:
 	var i := 0
 	for pos in Mapas.ENEMIGOS_INICIO:
 		i += 1
+		# Cada spawn toma el tipo temático de la zona en la que cae.
+		var region := _zona_en(pos)
+		var tipo: Dictionary = TIPOS_ENEMIGO.get(region, TIPOS_ENEMIGO["bosque"])
 		mundo_enemigos.append({
-			"nombre": "Muñeco %d" % i,
+			"nombre": "%s %d" % [str(tipo["nombre"]), i],
 			"pos": pos,
-			"hp": 45,
-			"hp_max": 45,
-			"danio": 6,
-			"alcance": 3,
-			"movimiento": 2,
+			"hp": int(tipo["hp"]),
+			"hp_max": int(tipo["hp"]),
+			"danio": int(tipo["danio"]),
+			"alcance": int(tipo["alcance"]),
+			"movimiento": int(tipo["movimiento"]),
+			# Zona a la que pertenece (para mensajes y colores futuros).
+			"region": region,
 			# Zona de vagabundeo: centro en el spawn y radio de 3 a 5 celdas.
 			"zona": pos,
 			"radio": 3 + (i % 3),
@@ -761,12 +849,14 @@ func _reiniciar_mundo() -> void:
 
 func _reiniciar_mundo_ui() -> void:
 	_reiniciar_mundo()
+	_comprobar_zona()
 	_refrescar_pueblo()
 	_log("Isla reiniciada: %d enemigos y personaje en el pueblo." % mundo_enemigos.size())
 
 
 func _construir_pueblo() -> void:
 	_pos_continua = Vector2(mundo_pos)
+	_celda_logica_vista = mundo_pos
 	_camino = []
 	_recalcular_pendiente = false
 	_destino = Vector2i(-1, -1)
@@ -821,7 +911,7 @@ func _construir_pueblo() -> void:
 
 	var ayuda := Label.new()
 	ayuda.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	ayuda.text = "Clic izquierdo: moverte · Clic derecho: combatir o hablar con el NPC (el \"!\" dorado del pueblo) para elegir habilidades."
+	ayuda.text = "Clic izquierdo: moverte · Clic derecho: combatir o hablar con los NPC (marcadores dorados: Maestro, Sanadora y Guía)."
 	panel.add_child(ayuda)
 
 	# Deslizador para ajustar la velocidad de desplazamiento en vivo (celdas/segundo).
@@ -865,6 +955,7 @@ func _construir_pueblo() -> void:
 
 	_refrescar_pueblo()
 	_log("Bienvenido a la isla. %d enemigos esperan." % mundo_enemigos.size())
+	_comprobar_zona()
 
 
 func _refrescar_pueblo() -> void:
@@ -880,8 +971,56 @@ func _refrescar_pueblo() -> void:
 	tablero.rango_resaltado = {}
 	tablero.aoe_preview = {}
 	tablero.queue_redraw()
-	lbl_estado.text = "Pueblo · %s · Nivel %d" % [str(_pagina()["nombre"]), int(_pagina()["nivel"])]
+	lbl_estado.text = "Pueblo · %s · %s · Nivel %d" % [
+		_nombre_zona(mundo_pos), str(_pagina()["nombre"]), int(_pagina()["nivel"]),
+	]
 	lbl_stats.text = "Enemigos restantes: %d\nPosición: (%d, %d)" % [mundo_enemigos.size(), mundo_pos.x, mundo_pos.y]
+	if vida_guardada >= 0:
+		lbl_stats.text += "\nHeridas pendientes: %d de vida (la Sanadora te cura)" % vida_guardada
+
+
+# =====================================================================
+# Zonas del mundo
+# =====================================================================
+
+## Zona de una celda: ciudad central y cuatro cuadrantes. Usa Mapas.ANCHO/ALTO
+## para seguir funcionando si el mapa cambia de tamaño.
+func _zona_en(c: Vector2i) -> String:
+	var centro := Vector2i(int(Mapas.ANCHO / 2.0), int(Mapas.ALTO / 2.0))
+	# La ciudad ocupa un rectángulo central proporcional (muralla incluida).
+	var mitad_x := maxi(4, int(round(float(Mapas.ANCHO) * 0.14)))
+	var mitad_y := maxi(3, int(round(float(Mapas.ALTO) * 0.14)))
+	if absi(c.x - centro.x) <= mitad_x and absi(c.y - centro.y) <= mitad_y:
+		return "ciudad"
+	if c.x < centro.x:
+		return "bosque" if c.y < centro.y else "pantano"
+	return "desierto" if c.y < centro.y else "nieve"
+
+
+## Nombre propio de la zona donde cae una celda.
+func _nombre_zona(c: Vector2i) -> String:
+	return str(NOMBRES_ZONA.get(_zona_en(c), "Tierras desconocidas"))
+
+
+## Detecta el cambio de zona al moverse, lo anota en el registro y refresca
+## el HUD del pueblo.
+func _comprobar_zona() -> void:
+	var zona := _zona_en(mundo_pos)
+	if zona == _zona_actual:
+		return
+	_zona_actual = zona
+	_log("[color=#d8b94a]Zona:[/color] entras en %s." % _nombre_zona(mundo_pos))
+	if raiz_pueblo != null:
+		_refrescar_pueblo()
+
+
+## La Sanadora del pueblo: restaura la vida para el próximo combate.
+func _curar_en_pueblo() -> void:
+	vida_guardada = -1
+	_log("[color=#6fcf8f]La Sanadora te atiende: entrarás al próximo combate con toda la vida.[/color]")
+	# Refresca el panel para quitar el aviso de heridas pendientes.
+	if raiz_pueblo != null:
+		_refrescar_pueblo()
 
 
 func _on_celda_pueblo(c: Vector2i) -> void:
@@ -905,15 +1044,27 @@ func _on_hover_pueblo(c: Vector2i) -> void:
 ## Cambia el destino. `inmediato` recalcula ya la ruta si el jugador está parado
 ## en el centro de una casilla (clic rápido); si va en tránsito, el destino nuevo
 ## se aplica al llegar a la siguiente casilla para no cortar la animación.
+## Las celdas no válidas se ignoran: al arrastrar el ratón por una roca, un
+## enemigo o un NPC se conserva el último destino bueno y no hay saltos.
 func _fijar_destino(c: Vector2i, inmediato := false) -> void:
+	if not _celda_destino_valida(c):
+		return
 	_destino = c
 	_recalcular_pendiente = true
 	if inmediato and _camino.is_empty() and _pos_continua == Vector2(mundo_pos):
 		_recalcular_camino()
 
 
+## ¿Se puede usar la celda como destino? Debe estar dentro del mapa y no estar
+## bloqueada ni ocupada por un enemigo o un NPC.
+func _celda_destino_valida(c: Vector2i) -> bool:
+	if not _en_tablero(c):
+		return false
+	return not Mapas.bloquea(c) and not _ocupada_pueblo(c)
+
+
 ## Ruta más corta (BFS) del jugador hasta la celda, sin incluir el punto de
-## partida. Evita obstáculos y enemigos.
+## partida. Evita obstáculos, enemigos y NPCs.
 func _camino_hacia(destino: Vector2i) -> Array:
 	return _buscar_camino(mundo_pos, destino, _ocupadas_pueblo())
 
@@ -948,11 +1099,13 @@ func _buscar_camino(desde: Vector2i, hasta: Vector2i, ocupadas: Dictionary = {})
 	return camino
 
 
-## Celdas ocupadas por enemigos (el jugador no las pisa).
+## Celdas ocupadas en el pueblo por enemigos y NPCs (el jugador no las pisa).
 func _ocupadas_pueblo() -> Dictionary:
 	var ocupadas := {}
 	for e in mundo_enemigos:
 		ocupadas[e["pos"]] = true
+	for npc in mundo_npcs:
+		ocupadas[npc["pos"]] = true
 	return ocupadas
 
 
@@ -971,6 +1124,7 @@ func _avanzar_hacia_destino() -> void:
 		_cancelar_destino()
 		return
 	mundo_pos = siguiente
+	_celda_logica_vista = siguiente
 	_pos_continua = Vector2(siguiente)
 	_camino.pop_front()
 	if _camino.is_empty():
@@ -1004,6 +1158,7 @@ func _mover_jugador_continuo(delta: float) -> void:
 		if dist <= restante or dist < 0.0001:
 			_pos_continua = Vector2(siguiente)
 			mundo_pos = siguiente
+			_celda_logica_vista = siguiente
 			_camino.pop_front()
 			restante -= dist
 			# Si el ratón cambió de destino, se recalcula en cuanto se pisa
@@ -1031,18 +1186,19 @@ func _recalcular_camino() -> void:
 		return
 	_camino = _camino_hacia(_destino)
 	if _camino.is_empty():
-		# Sin ruta (destino bloqueado, ocupado o fuera): se cancela.
+		# Sin ruta (destino bloqueado, ocupado o fuera): se descarta el destino
+		# pero no se toca la posición visual (parada suave, sin salto atrás).
 		_destino = Vector2i(-1, -1)
 		if tablero:
 			tablero.caminando = false
 
 
-## Detiene el movimiento y descarta el destino actual.
+## Detiene el movimiento y descarta el destino actual. La posición visual se
+## conserva tal cual (puede estar entre dos casillas): parada suave, sin saltos.
 func _cancelar_destino() -> void:
 	_destino = Vector2i(-1, -1)
 	_camino = []
 	_recalcular_pendiente = false
-	_pos_continua = Vector2(mundo_pos)
 	if tablero:
 		tablero.caminando = false
 
@@ -1158,9 +1314,108 @@ func _on_celda_derecha_pueblo(c: Vector2i) -> void:
 	for npc in mundo_npcs:
 		if npc["pos"] == c:
 			_log("Hablas con %s." % str(npc["nombre"]))
-			_ir_a_build()
+			# Cada NPC reacciona según su tipo.
+			match str(npc.get("tipo", "")):
+				"habilidades", "build":
+					_ir_a_build()
+				"escuela":
+					_mostrar_escuela(npc)
+				"sanadora":
+					_curar_en_pueblo()
+				_:
+					_log(str(npc.get("mensaje", "No tiene nada que decir.")))
 			return
 	_log("Ahí no hay nada con lo que interactuar.")
+
+
+## Diálogo de un maestro de escuela: su texto y los hechizos de su escuela.
+func _mostrar_escuela(npc: Dictionary) -> void:
+	var escuela := str(npc.get("escuela", ""))
+	if not Datos.ESCUELAS.has(escuela):
+		return
+	var info: Dictionary = Datos.ESCUELAS[escuela]
+	var color := str(info["color"])
+	var texto := "[i]%s[/i]\n\n" % str(npc.get("descripcion", ""))
+	for h in Datos.HECHIZOS:
+		if str(h["escuela"]) != escuela:
+			continue
+		texto += "[color=%s][b]%s[/b][/color] · %d PA · Alcance %d-%d\n%s\n\n" % [
+			color, str(h["nombre"]), int(h["pa"]),
+			int(h["rango_min"]), int(h["rango_max"]), str(h["desc"]),
+		]
+	texto += "[color=#9aa3ba]Consejo: %s\nPara aprenderlas, abre tu build con el Maestro de habilidades (◆).[/color]" % str(npc.get("consejo", ""))
+	_mostrar_caja_texto(
+		"%s · %s" % [str(npc.get("nombre", "Maestro")), str(info["nombre"])],
+		texto
+	)
+
+
+## Caja de diálogo genérica (velo + panel centrado).
+func _mostrar_caja_texto(titulo: String, contenido: String) -> void:
+	_cerrar_dialogo()
+	raiz_dialogo = Control.new()
+	raiz_dialogo.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	add_child(raiz_dialogo)
+
+	var velo := ColorRect.new()
+	velo.color = Color(0, 0, 0, 0.5)
+	velo.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	velo.mouse_filter = Control.MOUSE_FILTER_STOP
+	raiz_dialogo.add_child(velo)
+
+	var centro := CenterContainer.new()
+	centro.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	raiz_dialogo.add_child(centro)
+
+	var caja := PanelContainer.new()
+	caja.custom_minimum_size = Vector2(560, 0)
+	caja.add_theme_stylebox_override("panel", _estilo_caja())
+	centro.add_child(caja)
+
+	var margen := MarginContainer.new()
+	for lado in ["margin_left", "margin_right", "margin_top", "margin_bottom"]:
+		margen.add_theme_constant_override(lado, 16)
+	caja.add_child(margen)
+
+	var columna := VBoxContainer.new()
+	columna.add_theme_constant_override("separation", 8)
+	margen.add_child(columna)
+
+	var lbl := Label.new()
+	lbl.text = titulo
+	lbl.add_theme_font_size_override("font_size", 22)
+	columna.add_child(lbl)
+
+	var rico := RichTextLabel.new()
+	rico.bbcode_enabled = true
+	rico.fit_content = true
+	rico.custom_minimum_size = Vector2(520, 0)
+	rico.text = contenido
+	columna.add_child(rico)
+
+	var cerrar := Button.new()
+	cerrar.text = "Cerrar"
+	cerrar.pressed.connect(_cerrar_dialogo)
+	columna.add_child(cerrar)
+
+
+func _cerrar_dialogo() -> void:
+	if raiz_dialogo:
+		raiz_dialogo.queue_free()
+	raiz_dialogo = null
+
+
+## Primer hueco libre en anillos alrededor de `centro` (hasta 8 celdas).
+func _hueco_cercano(centro: Vector2i, ocupadas: Dictionary) -> Vector2i:
+	for radio in range(0, 9):
+		for dy in range(-radio, radio + 1):
+			for dx in range(-radio, radio + 1):
+				if absi(dx) + absi(dy) != radio:
+					continue
+				var c := centro + Vector2i(dx, dy)
+				if _en_tablero(c) and not ocupadas.has(c):
+					return c
+	return centro
 
 
 func _alcanzables_pueblo() -> Dictionary:
@@ -1182,9 +1437,14 @@ func _alcanzables_pueblo() -> Dictionary:
 	return resultado
 
 
+## Celdas ocupadas en el pueblo: las de los enemigos y las de los NPC. El
+## jugador no puede terminar dentro de ninguna.
 func _ocupada_pueblo(c: Vector2i) -> bool:
 	for e in mundo_enemigos:
 		if e["pos"] == c:
+			return true
+	for npc in mundo_npcs:
+		if npc["pos"] == c:
 			return true
 	return false
 
@@ -1315,7 +1575,9 @@ func _crear_botones_habilidad() -> void:
 func _actualizar_hud() -> void:
 	if tablero == null or lbl_stats == null:
 		return
-	var estado := "Ronda %d · %s" % [ronda, "Tu turno" if turno == "jugador" else "Turno de los muñecos"]
+	var estado := "Ronda %d · %s · %s" % [
+		ronda, _nombre_zona(mundo_pos), "Tu turno" if turno == "jugador" else "Turno de los muñecos",
+	]
 	if hechizo_activo != "":
 		estado += " · Hechizo: %s" % str(_hechizo(hechizo_activo)["nombre"])
 	lbl_estado.text = estado
@@ -1582,6 +1844,8 @@ func _otorgar_victoria() -> void:
 	_log("[color=#8fb7ff]Ganas %d XP.[/color]" % xp_ganada)
 	if subio:
 		_log("[color=#d8b94a]¡Subes de nivel! Ahora eres nivel %d.[/color]" % int(p["nivel"]))
+	# Conserva las heridas para el próximo combate; la Sanadora las cura.
+	vida_guardada = int(jugador["hp"]) if int(jugador["hp"]) < int(jugador["hp_max"]) else -1
 	_mostrar_fin("¡Victoria!", true)
 
 
@@ -1735,6 +1999,22 @@ func _distancia(a: Vector2i, b: Vector2i) -> int:
 # Utilidades
 # =====================================================================
 
+## Estilo de la caja de diálogo de los NPC.
+func _estilo_caja() -> StyleBoxFlat:
+	var estilo := StyleBoxFlat.new()
+	estilo.bg_color = Color(0.09, 0.1, 0.145, 0.98)
+	estilo.border_color = Color(0.62, 0.52, 0.3)
+	estilo.set_border_width_all(2)
+	estilo.set_corner_radius_all(10)
+	estilo.shadow_color = Color(0, 0, 0, 0.45)
+	estilo.shadow_size = 10
+	estilo.content_margin_left = 12
+	estilo.content_margin_right = 12
+	estilo.content_margin_top = 10
+	estilo.content_margin_bottom = 10
+	return estilo
+
+
 ## Marco 9-patch del panel lateral. Devuelve null si el asset no está disponible.
 func _marco_panel() -> StyleBox:
 	if not ResourceLoader.exists(RUTA_MARCO_PANEL):
@@ -1768,6 +2048,9 @@ func _log(texto: String) -> void:
 
 
 func _mostrar_fin(titulo: String, victoria: bool) -> void:
+	# Tras una derrota se reaparece descansado en el pueblo.
+	if not victoria:
+		vida_guardada = -1
 	if capa_fin:
 		capa_fin.queue_free()
 	capa_fin = ColorRect.new()

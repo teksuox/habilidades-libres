@@ -1,16 +1,24 @@
 extends Control
 
-## Tablero táctico. Pinta el terreno y los personajes con pixel art de los packs
-## CC0 (ver assets/LICENCIAS.md) y cae al dibujo vectorial original si falta
-## algún asset. No conoce las reglas del juego: solo dibuja el estado que le
-## pasa principal.gd y emite clics/hover por celda.
+## Tablero táctico con vista ISOMÉTRICA (proyección en diamante, 2.5D). Pinta el
+## terreno y los personajes con pixel art de los packs CC0 (ver
+## assets/LICENCIAS.md) y cae al dibujo vectorial original si falta algún asset.
+## No conoce las reglas del juego: solo dibuja el estado que le pasa
+## principal.gd y emite clics/hover por celda.
+##
+## Proyección: pantalla(x, y) = origen + Vector2((x - y) * lado_x * 0.5,
+## (x + y) * lado_y * 0.5), con lado_y = lado_x * 0.5 (aspecto 2:1). Cada celda
+## es un rombo; el suelo se dibuja por profundidad (x + y ascendente) y los
+## objetos/personajes se dibujan en pie en el centro de su rombo, intercalados
+## con los obstáculos por profundidad.
 ##
 ## Tiene dos vistas:
 ##  - Mapa completo (por defecto): encaja todo el mapa en el Control. Es la que
 ##    usa el combate.
-##  - Cámara que sigue al jugador (seguir_jugador = true): escala fija centrada
-##    en el personaje, con recorte en los bordes del mapa y un minimapa en la
-##    esquina superior derecha. Es la de exploración.
+##  - Cámara que sigue al jugador (seguir_jugador = true): escala fija (rombo
+##    de 56-72 px de ancho) centrada en el personaje, con recorte en los bordes
+##    del mapa y un minimapa ortogonal en la esquina superior derecha. Es la de
+##    exploración.
 
 signal celda_clicada(celda: Vector2i)
 signal celda_clicada_derecha(celda: Vector2i)
@@ -22,12 +30,17 @@ const Mapas = preload("res://scripts/mapas.gd")
 const COLOR_JUGADOR := Color(0.29, 0.56, 0.91)
 const COLOR_ENEMIGO := Color(0.85, 0.36, 0.36)
 const COLOR_TEXTO := Color(1, 1, 1)
+const COLOR_REJILLA := Color(0.067, 0.078, 0.102, 0.55)
 
 # --- Cámara de seguimiento ---
 # Con la cámara activa se ven ~18 celdas de ancho. El tamaño de celda no
 # depende del tamaño del mundo: el mapa puede crecer sin cambiar el zoom.
 const CELDAS_VISIBLES := 18.0
-const LADO_MIN := 40.0
+# Ancho del rombo de celda con la cámara activa (el alto siempre es la mitad).
+const CELDA_ANCHA_MIN := 56.0
+const CELDA_ANCHA_MAX := 72.0
+# Aspecto isométrico 2:1: alto = ancho * RELACION_ISO.
+const RELACION_ISO := 0.5
 
 # --- Minimapa (solo con la cámara activa) ---
 const MINIMAPA_MARGEN := 10.0
@@ -145,30 +158,117 @@ func _process(delta: float) -> void:
 
 
 # =====================================================================
-# Cámara y proyección
+# Cámara y proyección isométrica
 # =====================================================================
 
-## Tamaño en píxeles de una celda. Con la cámara activa se fija por el ancho
-## para mostrar ~18 celdas (sin tope superior: en pantallas anchas se mantiene
-## la misma vista); sin ella se encaja el mapa completo en el Control.
+## Ancho en píxeles del rombo de cada celda. Con la cámara activa es fijo
+## (entre 56 y 72 px) para que el zoom no dependa del tamaño del mundo; sin
+## cámara se encoge lo necesario para que todo el mapa quepa en el Control.
 func _lado() -> float:
 	if seguir_jugador:
-		return maxf(size.x / CELDAS_VISIBLES, LADO_MIN)
-	return min(size.x / float(Mapas.ANCHO), size.y / float(Mapas.ALTO))
+		return clampf(size.x / CELDAS_VISIBLES, CELDA_ANCHA_MIN, CELDA_ANCHA_MAX)
+	var total := float(Mapas.ANCHO + Mapas.ALTO)
+	if total <= 0.0:
+		return 0.0
+	# Ancho del mapa proyectado: total * lado / 2. Alto: total * lado / 4.
+	return minf(size.x * 2.0 / total, size.y * 4.0 / total) * 0.96
 
 
-## Esquina superior izquierda del mapa en coordenadas del Control.
+## Alto del rombo: la mitad del ancho (aspecto 2:1).
+func _lado_y(lx: float) -> float:
+	return lx * RELACION_ISO
+
+
+## Proyección de coordenadas de celda (continuas) a píxeles del Control.
+## Es exactamente pantalla(x, y) = origen + ((x - y) * lx/2, (x + y) * ly/2).
+func _proyectar(x: float, y: float, lx: float, ly: float, origen: Vector2) -> Vector2:
+	return origen + Vector2((x - y) * lx * 0.5, (x + y) * ly * 0.5)
+
+
+## Centro en pantalla del rombo de una celda entera.
+func _centro_celda(c: Vector2i, lx: float, ly: float, origen: Vector2) -> Vector2:
+	return _proyectar(float(c.x) + 0.5, float(c.y) + 0.5, lx, ly, origen)
+
+
+## Punto dentro del rombo: `frac` (0..1, 0..1) recorre las dos diagonales
+## (0,0) = esquina superior, (1,0) = derecha, (0,1) = izquierda, (1,1) = inferior.
+func _punto_rombo(c: Vector2i, frac: Vector2, lx: float, ly: float, origen: Vector2) -> Vector2:
+	var base := _proyectar(float(c.x), float(c.y), lx, ly, origen)
+	return base + Vector2(frac.x - frac.y, frac.x + frac.y) * Vector2(lx * 0.5, ly * 0.5)
+
+
+## Vértices del rombo de una celda (arriba, derecha, abajo, izquierda).
+func _rombo(c: Vector2i, lx: float, ly: float, origen: Vector2) -> PackedVector2Array:
+	var centro := _centro_celda(c, lx, ly, origen)
+	var hx := lx * 0.5
+	var hy := ly * 0.5
+	return PackedVector2Array([
+		centro + Vector2(0, -hy),
+		centro + Vector2(hx, 0),
+		centro + Vector2(0, hy),
+		centro + Vector2(-hx, 0),
+	])
+
+
+## Rombo escalado hacia su centro (factor < 1 encoge, > 1 agranda): se usa para
+## resaltados, detalles y para solapar un poco el relleno base entre vecinos.
+func _rombo_inset(c: Vector2i, lx: float, ly: float, origen: Vector2, factor: float) -> PackedVector2Array:
+	var centro := _centro_celda(c, lx, ly, origen)
+	var hx := lx * 0.5 * factor
+	var hy := ly * 0.5 * factor
+	return PackedVector2Array([
+		centro + Vector2(0, -hy),
+		centro + Vector2(hx, 0),
+		centro + Vector2(0, hy),
+		centro + Vector2(-hx, 0),
+	])
+
+
+## Rombo cerrado (5 puntos, el último repite el primero) para draw_polyline.
+func _rombo_cerrado(c: Vector2i, lx: float, ly: float, origen: Vector2) -> PackedVector2Array:
+	var puntos := _rombo(c, lx, ly, origen)
+	puntos.append(puntos[0])
+	return puntos
+
+
+## Cierra un polígono para dibujar su contorno.
+func _cerrar(poli: PackedVector2Array) -> PackedVector2Array:
+	var cerrado := poli.duplicate()
+	if not cerrado.is_empty():
+		cerrado.append(cerrado[0])
+	return cerrado
+
+
+## Esquina superior del rombo del mapa en coordenadas del Control. Con la
+## cámara activa se centra en el jugador y se recorta a los bordes del mapa.
 func _origen() -> Vector2:
-	var lado := _lado()
-	var mapa := Vector2(lado * Mapas.ANCHO, lado * Mapas.ALTO)
+	var lx := _lado()
+	var ly := _lado_y(lx)
+	if lx <= 0.0:
+		return size * 0.5
+	var w := float(Mapas.ANCHO)
+	var h := float(Mapas.ALTO)
+	# Caja envolvente del mapa proyectado: [min_x, max_x] x [0, max_y].
+	var min_x := -h * lx * 0.5
+	var max_x := w * lx * 0.5
+	var max_y := (w + h) * ly * 0.5
+	var ancho := max_x - min_x
 	if not seguir_jugador:
-		return (size - mapa) * 0.5
-	# Centra la cámara en el jugador y la recorta a los bordes del mapa para no
-	# mostrar vacío fuera de la isla.
-	var centro := (_centro_jugador() + Vector2(0.5, 0.5)) * lado
+		# Encaja el mapa completo centrando su caja envolvente en el Control.
+		return Vector2((size.x - ancho) * 0.5 - min_x, (size.y - max_y) * 0.5)
+	# Centra la cámara en el jugador (posición continua, +0.5 para el centro).
+	var pos := _centro_jugador() + Vector2(0.5, 0.5)
+	var centro := Vector2((pos.x - pos.y) * lx * 0.5, (pos.x + pos.y) * ly * 0.5)
 	var origen := size * 0.5 - centro
-	origen.x = (size.x - mapa.x) * 0.5 if mapa.x <= size.x else clampf(origen.x, size.x - mapa.x, 0.0)
-	origen.y = (size.y - mapa.y) * 0.5 if mapa.y <= size.y else clampf(origen.y, size.y - mapa.y, 0.0)
+	# Recorte a los bordes del mapa para no mostrar vacío fuera de la isla.
+	if ancho <= size.x:
+		origen.x = (size.x - ancho) * 0.5 - min_x
+	else:
+		origen.x = clampf(origen.x, size.x - max_x, -min_x)
+	if max_y <= size.y:
+		origen.y = (size.y - max_y) * 0.5
+	else:
+		origen.y = clampf(origen.y, size.y - max_y, 0.0)
 	return origen
 
 
@@ -177,17 +277,45 @@ func _centro_jugador() -> Vector2:
 	return jugador_visual if usar_visuales else Vector2(jugador_pos)
 
 
+## Inversa de la proyección: devuelve la celda continua (u, v) de un punto de
+## pantalla. Despejando de la fórmula:
+##   a = (px - ox) * 2 / lx = x - y
+##   b = (py - oy) * 2 / ly = x + y
+##   x = (a + b) / 2      y = (b - a) / 2
+func _celda_flotante(p: Vector2, lx: float, ly: float, origen: Vector2) -> Vector2:
+	var rel := p - origen
+	var a := rel.x * 2.0 / lx
+	var b := rel.y * 2.0 / ly
+	return Vector2((a + b) * 0.5, (b - a) * 0.5)
+
+
 ## Celdas que caen dentro del Control: sirve para no dibujar lo que no se ve.
-func _rango_visible(lado: float, origen: Vector2) -> Rect2i:
-	if lado <= 0.0 or size.x <= 0.0 or size.y <= 0.0:
+func _rango_visible(lx: float, ly: float, origen: Vector2) -> Rect2i:
+	if lx <= 0.0 or ly <= 0.0 or size.x <= 0.0 or size.y <= 0.0:
 		return Rect2i(0, 0, Mapas.ANCHO, Mapas.ALTO)
-	var x0 := maxi(0, floori(-origen.x / lado))
-	var y0 := maxi(0, floori(-origen.y / lado))
-	var x1 := mini(Mapas.ANCHO - 1, floori((size.x - origen.x) / lado))
-	var y1 := mini(Mapas.ALTO - 1, floori((size.y - origen.y) / lado))
-	if x1 < x0 or y1 < y0:
+	var p0 := _celda_flotante(Vector2.ZERO, lx, ly, origen)
+	var p1 := _celda_flotante(Vector2(size.x, 0), lx, ly, origen)
+	var p2 := _celda_flotante(Vector2(0, size.y), lx, ly, origen)
+	var p3 := _celda_flotante(Vector2(size.x, size.y), lx, ly, origen)
+	var x0 := floori(minf(minf(p0.x, p1.x), minf(p2.x, p3.x))) - 1
+	var y0 := floori(minf(minf(p0.y, p1.y), minf(p2.y, p3.y))) - 1
+	var x1 := ceili(maxf(maxf(p0.x, p1.x), maxf(p2.x, p3.x))) + 1
+	var y1 := ceili(maxf(maxf(p0.y, p1.y), maxf(p2.y, p3.y))) + 1
+	x0 = maxi(0, x0)
+	y0 = maxi(0, y0)
+	x1 = mini(Mapas.ANCHO, x1)
+	y1 = mini(Mapas.ALTO, y1)
+	if x1 <= x0 or y1 <= y0:
 		return Rect2i(0, 0, 0, 0)
-	return Rect2i(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+	return Rect2i(x0, y0, x1 - x0, y1 - y0)
+
+
+## ¿El rombo de la celda toca el Control? La caja de la vista es un rectángulo
+## girado: este test descarta las esquinas que el rectángulo engloba de más.
+func _rombo_visible(c: Vector2i, lx: float, ly: float, origen: Vector2) -> bool:
+	var centro := _centro_celda(c, lx, ly, origen)
+	var caja := Rect2(centro - Vector2(lx * 0.5, ly * 0.5), Vector2(lx, ly))
+	return caja.intersects(Rect2(Vector2(-1, -1), size + Vector2(2, 2)))
 
 
 ## ¿El punto cae dentro del Control (con margen)? Evita dibujar personajes
@@ -200,54 +328,113 @@ func _visible(p: Vector2, margen: float) -> bool:
 
 func _draw() -> void:
 	var fuente := ThemeDB.fallback_font
-	var lado := _lado()
+	var lx := _lado()
+	var ly := _lado_y(lx)
+	if lx <= 0.0 or size.x <= 0.0 or size.y <= 0.0:
+		return
 	var origen := _origen()
-	var vista := _rango_visible(lado, origen)
+	var vista := _rango_visible(lx, ly, origen)
+	# Objetos y personajes agrupados por profundidad (x + y) para intercalarlos
+	# con el suelo en el mismo recorrido.
+	var entidades := _cubos_entidades(lx, ly, origen, vista)
+	var d0 := vista.position.x + vista.position.y
+	var d1 := (vista.end.x - 1) + (vista.end.y - 1)
 
-	# --- Suelo, decoración, resaltados y rejilla (solo celdas visibles) ---
-	for y in range(vista.position.y, vista.end.y):
-		for x in range(vista.position.x, vista.end.x):
-			var c := Vector2i(x, y)
-			var rect := Rect2(origen + Vector2(x, y) * lado, Vector2(lado, lado))
-			_dibujar_suelo(c, rect)
-			_dibujar_decoracion(c, rect)
-			if alcanzables.has(c):
-				draw_rect(rect.grow(-1.0), Color(0.35, 0.65, 1.0, 0.28))
-			if rango_resaltado.has(c):
-				draw_rect(rect.grow(-1.0), Color(1.0, 0.8, 0.3, 0.18))
-			if aoe_preview.has(c):
-				draw_rect(rect.grow(-1.0), Color(1.0, 0.45, 0.3, 0.38))
-			draw_rect(rect, Color(0.067, 0.078, 0.102, 0.6), false, 1.0)
+	# Recorrido por diagonales: todo lo que tiene x + y = d se dibuja antes que
+	# lo que tiene x + y = d + 1, así lo cercano tapa a lo lejano.
+	for d in range(entidades.size()):
+		if d >= d0 and d <= d1:
+			var x0 := maxi(vista.position.x, d - (vista.end.y - 1))
+			var x1 := mini(vista.end.x - 1, d - vista.position.y)
+			for x in range(x0, x1 + 1):
+				var c := Vector2i(x, d - x)
+				if not _rombo_visible(c, lx, ly, origen):
+					continue
+				_dibujar_suelo(c, lx, ly, origen)
+				_dibujar_decoracion(c, lx, ly, origen)
+				_dibujar_resaltados(c, lx, ly, origen)
+				draw_polyline(_rombo_cerrado(c, lx, ly, origen), COLOR_REJILLA, 1.0)
+		var lista: Array = entidades[d]
+		for e in lista:
+			_dibujar_entidad(e, fuente, lx, ly, origen)
 
-	# --- Obstáculos (árboles, rocas, casas y setos) ---
-	# Un margen de una celda deja entrar los sprites altos que sobresalen.
+	# --- Minimapa (solo en la vista de exploración, siempre ortogonal) ---
+	if seguir_jugador:
+		_dibujar_minimapa(lx, origen)
+
+
+## Reúne obstáculos, jugador, enemigos y NPCs en cubos indexados por la parte
+## entera de su profundidad (x + y). Sin ordenaciones por frame.
+func _cubos_entidades(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> Array:
+	var cubos: Array = []
+	cubos.resize(Mapas.ANCHO + Mapas.ALTO + 1)
+	for i in cubos.size():
+		cubos[i] = []
 	var margen := vista.grow(1)
+
+	# Obstáculos: un margen de una celda deja entrar los sprites altos que
+	# sobresalen de su rombo.
 	for c in obstaculos:
 		if not _en_tablero(c) or not margen.has_point(c):
 			continue
 		if str(Mapas.tipo_en(c)["nombre"]) == "Agua":
 			continue  # el agua ya se dibuja como suelo
-		_dibujar_obstaculo(c, lado, origen)
+		_agregar_entidad(cubos, float(c.x + c.y), {"tipo": "obstaculo", "celda": c})
 
-	# --- Personajes ---
-	_dibujar_jugador(fuente, lado, origen)
+	# Jugador (posición continua si hay visuales).
+	var pj := _centro_jugador()
+	if _visible(_proyectar(pj.x + 0.5, pj.y + 0.5, lx, ly, origen), lx):
+		_agregar_entidad(cubos, pj.x + pj.y, {"tipo": "jugador"})
+
+	# Enemigos vivos.
 	for i in enemigos.size():
-		_dibujar_enemigo(i, enemigos[i], fuente, lado, origen)
-	for npc in npcs:
-		_dibujar_npc(npc, fuente, lado, origen)
+		var e: Dictionary = enemigos[i]
+		if int(e.get("hp", 1)) <= 0:
+			continue
+		var pos := Vector2(e["pos"])
+		if usar_visuales and enemigos_visuales.has(i):
+			pos = enemigos_visuales[i]
+		if not _visible(_proyectar(pos.x + 0.5, pos.y + 0.5, lx, ly, origen), lx):
+			continue
+		_agregar_entidad(cubos, pos.x + pos.y, {"tipo": "enemigo", "indice": i, "datos": e})
 
-	# --- Minimapa (solo en la vista de exploración) ---
-	if seguir_jugador:
-		_dibujar_minimapa(lado, origen)
+	# NPCs.
+	for npc in npcs:
+		var pos := Vector2(npc["pos"])
+		if not _visible(_proyectar(pos.x + 0.5, pos.y + 0.5, lx, ly, origen), lx):
+			continue
+		_agregar_entidad(cubos, pos.x + pos.y, {"tipo": "npc", "npc": npc})
+	return cubos
+
+
+## Inserta una entidad en el cubo de su profundidad.
+func _agregar_entidad(cubos: Array, profundidad: float, datos: Dictionary) -> void:
+	var i := clampi(int(floorf(profundidad)), 0, cubos.size() - 1)
+	var cubo: Array = cubos[i]
+	cubo.append(datos)
+
+
+## Dibuja una entidad ya reunida (siempre en pie, sin cizallar).
+func _dibujar_entidad(e: Dictionary, fuente: Font, lx: float, ly: float, origen: Vector2) -> void:
+	match str(e["tipo"]):
+		"obstaculo":
+			_dibujar_obstaculo(e["celda"], lx, ly, origen)
+		"jugador":
+			_dibujar_jugador(fuente, lx, ly, origen)
+		"enemigo":
+			_dibujar_enemigo(int(e["indice"]), e["datos"], fuente, lx, ly, origen)
+		"npc":
+			_dibujar_npc(e["npc"], fuente, lx, ly, origen)
 
 
 # =====================================================================
 # Terreno
 # =====================================================================
 
-## Terreno según el mapa de mapas.gd. El agua sigue siendo un obstáculo para la
-## lógica (la define principal.gd); aquí solo se pinta. Los nombres vienen de
-## Mapas.TERRENOS, así que los terrenos nuevos se reconocen sin tocar este código.
+## Terreno según el mapa de mapas.gd. Los nombres vienen de Mapas.TERRENOS,
+## así que los terrenos nuevos se reconocen añadiendo un caso aquí. El agua
+## sigue siendo un obstáculo para la lógica (la define principal.gd); aquí
+## solo se pinta.
 func _tipo_suelo(c: Vector2i) -> String:
 	match str(Mapas.tipo_en(c)["nombre"]):
 		"Agua":
@@ -258,44 +445,107 @@ func _tipo_suelo(c: Vector2i) -> String:
 			return "flores"
 		"Seto":
 			return "seto"
+		"Arena", "Desierto", "Arena/Desierto":
+			return "arena"
+		"Nieve":
+			return "nieve"
+		"Pantano":
+			return "pantano"
+		"Pavimento", "Pavimento de ciudad", "Ciudad":
+			return "pavimento"
+		"Playa":
+			return "playa"
+		"Puente":
+			return "puente"
+		"Acantilado":
+			return "acantilado"
 		_:
 			return "hierba"
 
 
-func _dibujar_suelo(c: Vector2i, rect: Rect2) -> void:
-	match _tipo_suelo(c):
+## Color base del rombo (fallback vectorial y fondo bajo las texturas).
+func _color_base_suelo(tipo: String, c: Vector2i) -> Color:
+	match tipo:
+		"agua":
+			return Color(0.18, 0.35, 0.55)
+		"tierra":
+			return Color(0.35, 0.26, 0.18)
+		"flores":
+			return Color(0.22, 0.4, 0.2)
+		"seto":
+			return Color(0.18, 0.32, 0.16)
+		"arena":
+			return Color(0.83, 0.73, 0.46)
+		"playa":
+			return Color(0.91, 0.84, 0.62)
+		"nieve":
+			return Color(0.84, 0.89, 0.97)
+		"pantano":
+			return Color(0.24, 0.3, 0.18)
+		"pavimento":
+			return Color(0.56, 0.56, 0.6)
+		"puente":
+			return Color(0.5, 0.35, 0.2)
+		"acantilado":
+			return Color(0.38, 0.37, 0.41)
+		_:
+			return Color(0.125, 0.141, 0.18) if (c.x + c.y) % 2 == 0 else Color(0.149, 0.169, 0.216)
+
+
+func _dibujar_suelo(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
+	var tipo := _tipo_suelo(c)
+	# Relleno base: asegura que los rombos encajen sin huecos entre vecinos
+	# (se agranda un 1 % para tapar posibles costuras de rasterizado).
+	draw_colored_polygon(_rombo_inset(c, lx, ly, origen, 1.01), _color_base_suelo(tipo, c))
+	match tipo:
 		"agua":
 			if _atlas_rogue:
 				# Dos celdas de agua del atlas para un pequeño oleaje continuo.
 				var columna := int(_tiempo * 3.0) % 2
-				draw_texture_rect_region(_atlas_rogue, rect, Rect2(columna * PASO_ATLAS, 0, 16, 16))
+				_textura_rombo(
+					_atlas_rogue, c, lx, ly, origen,
+					Rect2(columna * PASO_ATLAS, 0, 16, 16), Color(1, 1, 1, 0.9)
+				)
 			else:
-				draw_rect(rect, Color(0.18, 0.35, 0.55))
+				_detalle_agua(c, lx, ly, origen)
 		"tierra":
 			if _atlas_rogue:
-				draw_texture_rect_region(_atlas_rogue, rect, Rect2(6 * PASO_ATLAS, 1 * PASO_ATLAS, 16, 16))
-			else:
-				draw_rect(rect, Color(0.35, 0.26, 0.18))
+				_textura_rombo(_atlas_rogue, c, lx, ly, origen, Rect2(6 * PASO_ATLAS, 1 * PASO_ATLAS, 16, 16))
 		"flores":
 			# Terreno transitable de flores: base del tileset y flores que se mecen.
 			if _tex_flores:
-				draw_texture_rect(_tex_flores, rect, false)
+				_textura_rombo(_tex_flores, c, lx, ly, origen)
 			else:
-				_dibujar_hierba(c, rect)
-			_dibujar_matas_y_flores(rect, _hash_celda(c), true)
+				_dibujar_textura_hierba(c, lx, ly, origen)
+			_dibujar_matas_y_flores(c, lx, ly, origen, _hash_celda(c), true)
 		"seto":
 			# El seto se pinta como obstáculo encima; aquí va su base de hierba
 			# con una sombra suave para que se asiente en el suelo.
-			_dibujar_hierba(c, rect)
-			draw_rect(rect, Color(0, 0, 0, 0.14))
+			_dibujar_textura_hierba(c, lx, ly, origen)
+			draw_colored_polygon(_rombo(c, lx, ly, origen), Color(0, 0, 0, 0.14))
+		"arena":
+			_detalle_arena(c, lx, ly, origen, false)
+		"playa":
+			_detalle_arena(c, lx, ly, origen, true)
+		"nieve":
+			_detalle_nieve(c, lx, ly, origen)
+		"pantano":
+			_detalle_pantano(c, lx, ly, origen)
+		"pavimento":
+			_detalle_pavimento(c, lx, ly, origen)
+		"puente":
+			_detalle_puente(c, lx, ly, origen)
+		"acantilado":
+			_detalle_acantilado(c, lx, ly, origen)
 		_:
-			_dibujar_hierba(c, rect)
+			_dibujar_textura_hierba(c, lx, ly, origen)
 			if ambiente:
-				_dibujar_matas_y_flores(rect, _hash_celda(c), false)
+				_dibujar_matas_y_flores(c, lx, ly, origen, _hash_celda(c), false)
 
 
-## Base de hierba con variación determinista por celda (y fallback vectorial).
-func _dibujar_hierba(c: Vector2i, rect: Rect2) -> void:
+## Textura de hierba con variación determinista por celda (y fallback: queda el
+## color base del rombo, ya pintado).
+func _dibujar_textura_hierba(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
 	var tex := _tex_hierba
 	var h := _hash_celda(c)
 	if h % 11 == 0 and _tex_flores:
@@ -303,28 +553,49 @@ func _dibujar_hierba(c: Vector2i, rect: Rect2) -> void:
 	elif h % 5 == 0 and _tex_hierba_var:
 		tex = _tex_hierba_var
 	if tex:
-		draw_texture_rect(tex, rect, false)
+		_textura_rombo(tex, c, lx, ly, origen)
+
+
+## Dibuja una textura deformada para que ocupe el rombo de la celda. La matriz
+## lleva el cuadrado unidad (0..1) al rombo: es una cizalladura isométrica.
+func _textura_rombo(
+		tex: Texture2D, c: Vector2i, lx: float, ly: float, origen: Vector2,
+		region: Rect2 = Rect2(), modulate: Color = Color.WHITE
+) -> void:
+	if tex == null:
+		return
+	# Se infla un 2 % alrededor del centro para que no queden costuras finas
+	# entre rombos vecinos.
+	var ajuste := 1.02
+	var hx := lx * 0.5 * ajuste
+	var hy := ly * 0.5 * ajuste
+	var base := _proyectar(float(c.x), float(c.y), lx, ly, origen)
+	base.y += ly * 0.5 * (1.0 - ajuste)
+	draw_set_transform_matrix(Transform2D(Vector2(hx, hy), Vector2(-hx, hy), base))
+	var cuadrado := Rect2(0, 0, 1, 1)
+	if region.size.x > 0.0:
+		draw_texture_rect_region(tex, cuadrado, region, modulate)
 	else:
-		var base := Color(0.125, 0.141, 0.18) if (c.x + c.y) % 2 == 0 else Color(0.149, 0.169, 0.216)
-		draw_rect(rect, base)
+		draw_texture_rect(tex, cuadrado, false, modulate)
+	draw_set_transform_matrix(Transform2D.IDENTITY)
 
 
 ## Matas de hierba y flores que se mecen. `denso` se usa en el terreno de flores.
-func _dibujar_matas_y_flores(rect: Rect2, semilla: int, denso: bool) -> void:
-	var lado := rect.size.x
+func _dibujar_matas_y_flores(
+		c: Vector2i, lx: float, ly: float, origen: Vector2, semilla: int, denso: bool
+) -> void:
 	var cantidad := 3 if denso else 1
+	var tam := ly * 0.9
 	for i in cantidad:
 		var h := (semilla + i * 977) & 0x7fffffff
-		# Punto determinista dentro de la celda y fase distinta por mata.
-		var punto := rect.position + Vector2(
-			0.18 + float(h % 64) / 100.0,
-			0.5 + float((h >> 6) % 40) / 100.0
-		) * lado
+		# Punto determinista dentro del rombo y fase distinta por mata.
+		var frac := Vector2(0.18 + float(h % 64) / 100.0, 0.5 + float((h >> 6) % 40) / 100.0)
+		var punto := _punto_rombo(c, frac, lx, ly, origen)
 		var fase := _tiempo * 2.0 + float(h % 628) / 100.0
 		if h % 3 == 0:
-			_dibujar_flor(punto, lado * 0.8, fase, _color_flor(h))
+			_dibujar_flor(punto, tam, fase, _color_flor(h))
 		else:
-			_dibujar_mata(punto, lado * 0.8, fase)
+			_dibujar_mata(punto, tam, fase)
 
 
 ## Mata de tres briznas que se inclina con el viento.
@@ -369,41 +640,40 @@ func _color_flor(semilla: int) -> Color:
 
 
 ## Decoración pequeña sobre el terreno: flores, matas y props del atlas.
-## Nunca se pinta sobre casas, agua, rocas, árboles ni setos.
-func _dibujar_decoracion(c: Vector2i, rect: Rect2) -> void:
+## Nunca se pinta sobre casas, agua, rocas, árboles, setos, puentes ni acantilados.
+func _dibujar_decoracion(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
 	var tipo := str(Mapas.tipo_en(c)["nombre"])
-	if tipo == "Agua" or tipo == "Casa" or tipo == "Roca" or tipo == "Árbol" or tipo == "Seto":
+	if tipo in ["Agua", "Casa", "Roca", "Árbol", "Seto", "Acantilado", "Puente"]:
 		return
 	var h := _hash_celda(c)
-	var lado := rect.size.x
 	# Matas y flores vectoriales que se mecen.
 	if h % 5 == 1:
-		_dibujar_mata(rect.position + _punto_celda(c, 11) * lado, lado * 0.85, _fase(c, 13))
+		_dibujar_mata(_punto_rombo(c, _punto_celda(c, 11), lx, ly, origen), ly * 0.85, _fase(c, 13))
 	if h % 7 == 2:
 		_dibujar_flor(
-			rect.position + _punto_celda(c, 5) * lado,
-			lado * 0.85,
+			_punto_rombo(c, _punto_celda(c, 5), lx, ly, origen),
+			ly * 0.85,
 			_fase(c, 7),
 			_color_flor(h)
 		)
 	# Parches de textura pequeños: flores del tileset y arbustos del atlas.
 	if h % 19 == 3 and _tex_flores:
-		var tam := lado * 0.42
+		var tam := ly * 0.45
 		draw_texture_rect(
 			_tex_flores,
 			Rect2(
-				rect.position + _punto_celda(c, 17) * lado - Vector2(tam, tam) * 0.5,
+				_punto_rombo(c, _punto_celda(c, 17), lx, ly, origen) - Vector2(tam, tam) * 0.5,
 				Vector2(tam, tam)
 			),
 			false,
 			Color(1, 1, 1, 0.85)
 		)
 	if h % 31 == 4 and _atlas_rogue:
-		var tam := lado * 0.5
+		var tam := ly * 0.55
 		draw_texture_rect_region(
 			_atlas_rogue,
 			Rect2(
-				rect.position + _punto_celda(c, 23) * lado - Vector2(tam, tam * 0.4),
+				_punto_rombo(c, _punto_celda(c, 23), lx, ly, origen) - Vector2(tam, tam * 0.4),
 				Vector2(tam, tam)
 			),
 			_celda_atlas(13, 9)
@@ -421,22 +691,121 @@ func _fase(c: Vector2i, sal: int) -> float:
 	return _tiempo * 1.9 + float((_hash_celda(c) + sal * 131) % 628) / 100.0
 
 
-func _dibujar_obstaculo(c: Vector2i, lado: float, origen: Vector2) -> void:
-	var esquina := origen + Vector2(c) * lado
+# --- Detalles vectoriales por terreno (fallback si faltan texturas) ---
+
+## Puntitos deterministas dentro del rombo.
+func _motas(
+		c: Vector2i, lx: float, ly: float, origen: Vector2, sal: int, cantidad: int,
+		color: Color, tam: float
+) -> void:
+	var h := _hash_celda(c) ^ (sal * 2654435761)
+	for _i in cantidad:
+		h = (h * 1103515245 + 12345) & 0x7fffffff
+		var frac := Vector2(0.15 + float(h % 70) / 100.0, 0.15 + float((h >> 7) % 70) / 100.0)
+		draw_circle(_punto_rombo(c, frac, lx, ly, origen), maxf(1.0, tam), color)
+
+
+## Olas del agua cuando no hay atlas.
+func _detalle_agua(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
+	var centro := _centro_celda(c, lx, ly, origen)
+	var vaiven := sin(_tiempo * 2.0 + float(_hash_celda(c) % 17)) * ly * 0.06
+	var ancho := maxf(1.0, ly * 0.04)
+	draw_line(
+		centro + Vector2(-lx * 0.25, vaiven),
+		centro + Vector2(lx * 0.05, vaiven),
+		Color(0.5, 0.7, 0.9, 0.5), ancho
+	)
+	draw_line(
+		centro + Vector2(-lx * 0.05, ly * 0.18),
+		centro + Vector2(lx * 0.25, ly * 0.18),
+		Color(0.5, 0.7, 0.9, 0.35), ancho
+	)
+
+
+## Arena clara (playa) o arena de desierto, con motas de conchas y sombras.
+func _detalle_arena(c: Vector2i, lx: float, ly: float, origen: Vector2, playa: bool) -> void:
+	var oscuro := Color(0.72, 0.6, 0.38, 0.55)
+	var claro := Color(0.98, 0.94, 0.78, 0.75) if playa else Color(0.94, 0.86, 0.6, 0.6)
+	_motas(c, lx, ly, origen, 3, 4, oscuro, ly * 0.035)
+	_motas(c, lx, ly, origen, 7, 3, claro, ly * 0.03)
+	if playa and _hash_celda(c) % 9 == 0:
+		# Pequeña línea de espuma en el borde del rombo.
+		var r := _rombo(c, lx, ly, origen)
+		draw_line(r[0].lerp(r[3], 0.15), r[0].lerp(r[1], 0.15), Color(1, 1, 1, 0.35), maxf(1.0, ly * 0.035))
+
+
+## Nieve con motas azuladas y brillos.
+func _detalle_nieve(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
+	_motas(c, lx, ly, origen, 3, 3, Color(0.7, 0.78, 0.9, 0.5), ly * 0.04)
+	_motas(c, lx, ly, origen, 9, 2, Color(1, 1, 1, 0.8), ly * 0.05)
+
+
+## Pantano: manchas oscuras y alguna charca.
+func _detalle_pantano(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
+	_motas(c, lx, ly, origen, 5, 3, Color(0.16, 0.22, 0.12, 0.7), ly * 0.06)
+	if _hash_celda(c) % 7 == 0:
+		draw_colored_polygon(_rombo_inset(c, lx, ly, origen, 0.45), Color(0.15, 0.3, 0.3, 0.55))
+
+
+## Pavimento: junta diagonal ocasional y brillo interior.
+func _detalle_pavimento(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
+	draw_colored_polygon(_rombo_inset(c, lx, ly, origen, 0.82), Color(1, 1, 1, 0.05))
+	if _hash_celda(c) % 5 == 0:
+		var r := _rombo(c, lx, ly, origen)
+		draw_line(r[0], r[2], Color(0.35, 0.35, 0.38, 0.6), 1.0)
+
+
+## Puente de madera: tablones paralelos a una de las diagonales.
+func _detalle_puente(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
+	var r := _rombo(c, lx, ly, origen)
+	var ancho := maxf(1.0, ly * 0.045)
+	for t in [0.25, 0.5, 0.75]:
+		draw_line(r[0].lerp(r[3], t), r[1].lerp(r[2], t), Color(0.3, 0.2, 0.1, 0.7), ancho)
+	# Bordes laterales más oscuros: da sensación de pasarela.
+	draw_line(r[0], r[3], Color(0.3, 0.2, 0.1, 0.5), ancho * 1.4)
+	draw_line(r[1], r[2], Color(0.3, 0.2, 0.1, 0.5), ancho * 1.4)
+
+
+## Acantilado: facetas de roca dentro del rombo.
+func _detalle_acantilado(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
+	var r := _rombo(c, lx, ly, origen)
+	var centro := _centro_celda(c, lx, ly, origen)
+	draw_colored_polygon(PackedVector2Array([r[0], r[1], centro, r[3]]), Color(0.5, 0.49, 0.53, 0.8))
+	draw_colored_polygon(PackedVector2Array([r[3], r[2], centro]), Color(0.3, 0.29, 0.33, 0.8))
+
+
+## Resaltados (alcanzables, rango y AoE) como rombos semitransparentes.
+func _dibujar_resaltados(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
+	if alcanzables.has(c):
+		draw_colored_polygon(_rombo_inset(c, lx, ly, origen, 0.84), Color(0.35, 0.65, 1.0, 0.3))
+	if rango_resaltado.has(c):
+		draw_colored_polygon(_rombo_inset(c, lx, ly, origen, 0.84), Color(1.0, 0.8, 0.3, 0.2))
+	if aoe_preview.has(c):
+		draw_colored_polygon(_rombo_inset(c, lx, ly, origen, 0.84), Color(1.0, 0.45, 0.3, 0.4))
+
+
+# =====================================================================
+# Objetos del mapa
+# =====================================================================
+
+func _dibujar_obstaculo(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
+	var centro := _centro_celda(c, lx, ly, origen)
 	var tipo := str(Mapas.tipo_en(c)["nombre"])
 	var h := _hash_celda(c)
 	match tipo:
 		"Casa":
-			_dibujar_casa(esquina, lado)
+			_dibujar_casa(centro, lx, ly)
 		"Roca":
 			if h % 2 == 0 and _tex_roca_grande:
-				draw_texture_rect(_tex_roca_grande, _rect_apoyado(esquina, lado, 0.8), false)
+				draw_texture_rect(_tex_roca_grande, _rect_en_pie(centro, lx, 0.8), false)
 			elif _tex_roca:
-				draw_texture_rect(_tex_roca, _rect_apoyado(esquina, lado, 0.72), false)
+				draw_texture_rect(_tex_roca, _rect_en_pie(centro, lx, 0.72), false)
 			else:
-				draw_rect(Rect2(esquina, Vector2(lado, lado)).grow(-2.0), Color(0.3, 0.3, 0.34))
+				_dibujar_penasco(centro, lx, ly, h, false)
 		"Seto":
-			_dibujar_seto(esquina, lado, h)
+			_dibujar_seto(centro, lx, ly, h)
+		"Acantilado":
+			_dibujar_penasco(centro, lx, ly, h, true)
 		_:
 			# Árboles (y cualquier otro obstáculo bloqueante).
 			if _atlas_rogue:
@@ -448,139 +817,176 @@ func _dibujar_obstaculo(c: Vector2i, lado: float, origen: Vector2) -> void:
 						region = _celda_atlas(16, 9)  # conífera
 					_:
 						region = _celda_atlas(15, 9)  # árbol redondo alternativo
-				draw_texture_rect_region(_atlas_rogue, _rect_apoyado(esquina, lado, 1.05), region)
+				draw_texture_rect_region(_atlas_rogue, _rect_en_pie(centro, lx, 1.05), region)
 			elif _tex_roca:
-				draw_texture_rect(_tex_roca, _rect_apoyado(esquina, lado, 0.72), false)
+				draw_texture_rect(_tex_roca, _rect_en_pie(centro, lx, 0.72), false)
 			else:
-				draw_rect(Rect2(esquina, Vector2(lado, lado)).grow(-2.0), Color(0.235, 0.275, 0.345))
+				_dibujar_arbol_vectorial(centro, lx, h)
+
+
+## Peñasco vectorial (rocas y acantilados) con una cara iluminada.
+func _dibujar_penasco(centro: Vector2, lx: float, ly: float, semilla: int, grande: bool) -> void:
+	var alto := lx * (0.62 if grande else 0.38)
+	var ancho := lx * (0.72 if grande else 0.5)
+	var base := centro + Vector2(0, ly * 0.2)
+	var poli := PackedVector2Array([
+		base + Vector2(-ancho * 0.5, 0),
+		base + Vector2(-ancho * 0.35, -alto * 0.55),
+		base + Vector2(-ancho * 0.1, -alto),
+		base + Vector2(ancho * 0.25, -alto * 0.75),
+		base + Vector2(ancho * 0.5, -alto * 0.15),
+	])
+	draw_colored_polygon(poli, Color(0.36, 0.35, 0.39))
+	draw_colored_polygon(
+		PackedVector2Array([poli[2], poli[3], poli[4], base + Vector2(0, -alto * 0.3)]),
+		Color(0.47, 0.46, 0.5)
+	)
+	draw_polyline(_cerrar(poli), Color(0.22, 0.21, 0.24), 1.5)
+	if grande and semilla % 3 == 0:
+		# Grieta para variar los acantilados.
+		draw_line(base + Vector2(-ancho * 0.1, -alto * 0.8), base + Vector2(ancho * 0.05, -alto * 0.2), Color(0.24, 0.23, 0.26, 0.8), 1.0)
+
+
+## Árbol vectorial: tronco y copa de bolas.
+func _dibujar_arbol_vectorial(centro: Vector2, lx: float, semilla: int) -> void:
+	var base := centro + Vector2(0, lx * 0.12)
+	draw_line(base, base - Vector2(0, lx * 0.3), Color(0.35, 0.24, 0.16), maxf(2.0, lx * 0.08))
+	for i in 3:
+		var dx := (float(i) - 1.0) * lx * 0.16
+		var dy := lx * 0.42 + float((semilla >> i) % 5)
+		draw_circle(base - Vector2(dx, dy), lx * 0.22, Color(0.2, 0.42, 0.2))
 
 
 ## Seto/arbusto verde: varias bolas superpuestas que se balancean con el viento.
-func _dibujar_seto(esquina: Vector2, lado: float, semilla: int) -> void:
+func _dibujar_seto(centro: Vector2, lx: float, ly: float, semilla: int) -> void:
 	var vaiven := 0.0
 	if ambiente:
-		vaiven = sin(_tiempo * 1.6 + float(semilla % 17)) * lado * 0.015
-	# Sombra/base oscura para asentar el seto en la celda.
-	draw_rect(
-		Rect2(esquina + Vector2(lado * 0.08, lado * 0.42), Vector2(lado * 0.84, lado * 0.5)),
-		Color(0.12, 0.24, 0.13)
-	)
+		vaiven = sin(_tiempo * 1.6 + float(semilla % 17)) * lx * 0.01
+	# Sombra/base oscura para asentar el seto en el rombo.
+	draw_set_transform(centro + Vector2(0, ly * 0.25), 0.0, Vector2(1.0, 0.45))
+	draw_circle(Vector2.ZERO, lx * 0.32, Color(0.12, 0.24, 0.13, 0.8))
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 	for i in 5:
 		var h := semilla + i * 53
-		var cx := 0.18 + float(h % 64) / 100.0
-		var cy := 0.42 + float((h >> 6) % 28) / 100.0
-		var radio := lado * (0.16 + float((h >> 4) % 10) / 100.0)
+		var cx := (float(h % 64) / 100.0 - 0.32) * lx
+		var cy := -(float((h >> 6) % 28) / 100.0) * lx * 0.45
+		var radio := lx * (0.13 + float((h >> 4) % 10) / 100.0)
 		var col := Color(0.22, 0.45, 0.2) if i % 2 == 0 else Color(0.27, 0.52, 0.24)
-		draw_circle(esquina + Vector2(cx * lado + vaiven, cy * lado), radio, col)
+		draw_circle(centro + Vector2(cx + vaiven, cy), radio, col)
 	# Brillo superior para dar volumen.
-	draw_circle(
-		esquina + Vector2(lado * 0.35 + vaiven, lado * 0.4),
-		lado * 0.16,
-		Color(0.35, 0.6, 0.3, 0.8)
-	)
+	draw_circle(centro + Vector2(vaiven - lx * 0.1, -lx * 0.3), lx * 0.13, Color(0.35, 0.6, 0.3, 0.8))
 
 
 ## Casa vectorial: pared, tejado y puerta. Se usa cuando el mapa marca "Casa".
-func _dibujar_casa(esquina: Vector2, lado: float) -> void:
-	var pared := Rect2(esquina + Vector2(lado * 0.14, lado * 0.4), Vector2(lado * 0.72, lado * 0.5))
+func _dibujar_casa(centro: Vector2, lx: float, ly: float) -> void:
+	var base := centro + Vector2(0, ly * 0.15)
+	draw_set_transform(base, 0.0, Vector2(1.0, 0.45))
+	draw_circle(Vector2.ZERO, lx * 0.34, Color(0, 0, 0, 0.25))
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	var pared := Rect2(base + Vector2(-lx * 0.3, -lx * 0.36), Vector2(lx * 0.6, lx * 0.36))
 	draw_rect(pared, Color(0.78, 0.62, 0.42))
 	draw_rect(pared, Color(0.35, 0.26, 0.18), false, 2.0)
 	var tejado := PackedVector2Array([
-		esquina + Vector2(lado * 0.06, lado * 0.42),
-		esquina + Vector2(lado * 0.5, lado * 0.1),
-		esquina + Vector2(lado * 0.94, lado * 0.42),
+		base + Vector2(-lx * 0.4, -lx * 0.34),
+		base + Vector2(0, -lx * 0.72),
+		base + Vector2(lx * 0.4, -lx * 0.34),
 	])
 	draw_colored_polygon(tejado, Color(0.62, 0.24, 0.2))
-	var puerta := Rect2(esquina + Vector2(lado * 0.41, lado * 0.62), Vector2(lado * 0.18, lado * 0.28))
+	draw_polyline(_cerrar(tejado), Color(0.4, 0.15, 0.12), 1.5)
+	var puerta := Rect2(base + Vector2(-lx * 0.08, -lx * 0.2), Vector2(lx * 0.16, lx * 0.2))
 	draw_rect(puerta, Color(0.3, 0.2, 0.14))
 
 
 # =====================================================================
-# Personajes
+# Personajes (siempre en pie, sin cizallar)
 # =====================================================================
 
-func _dibujar_jugador(fuente: Font, lado: float, origen: Vector2) -> void:
-	var pos := _centro_jugador()
-	var centro := origen + (pos + Vector2(0.5, 0.5)) * lado
-	if not _visible(centro, lado):
+func _dibujar_jugador(fuente: Font, lx: float, ly: float, origen: Vector2) -> void:
+	var pos := _centro_jugador() + Vector2(0.5, 0.5)
+	var centro := _proyectar(pos.x, pos.y, lx, ly, origen)
+	if not _visible(centro, lx):
 		return
-	_dibujar_sombra(centro, lado)
+	_dibujar_sombra(centro + Vector2(0, ly * 0.3), lx)
 	if _tex_jugador:
 		var region := Rect2(_frame * TAM_JUGADOR, 0, TAM_JUGADOR, TAM_JUGADOR)
-		draw_texture_rect_region(_tex_jugador, _rect_cuadrado(centro, lado * 1.25), region)
+		draw_texture_rect_region(_tex_jugador, _rect_cuadrado(centro - Vector2(0, lx * 0.3), lx * 1.1), region)
 	else:
-		draw_circle(centro, lado * 0.32, COLOR_JUGADOR)
+		draw_circle(centro - Vector2(0, lx * 0.18), lx * 0.22, COLOR_JUGADOR)
 		draw_string(
 			fuente,
-			centro + Vector2(-lado * 0.5, lado * 0.14),
+			centro + Vector2(-lx * 0.5, lx * 0.1),
 			"TÚ",
 			HORIZONTAL_ALIGNMENT_CENTER,
-			lado,
-			int(lado * 0.26),
+			lx,
+			int(lx * 0.22),
 			COLOR_TEXTO
 		)
 
 
-func _dibujar_enemigo(indice: int, e: Dictionary, fuente: Font, lado: float, origen: Vector2) -> void:
+func _dibujar_enemigo(
+		indice: int, e: Dictionary, fuente: Font, lx: float, ly: float, origen: Vector2
+) -> void:
 	if int(e["hp"]) <= 0:
 		return
-	var cpos: Vector2i = e["pos"]
-	var pos := Vector2(cpos)
+	var pos := Vector2(e["pos"])
 	if usar_visuales and enemigos_visuales.has(indice):
 		pos = enemigos_visuales[indice]
-	var centro := origen + (pos + Vector2(0.5, 0.5)) * lado
-	if not _visible(centro, lado):
+	var centro := _proyectar(pos.x + 0.5, pos.y + 0.5, lx, ly, origen)
+	if not _visible(centro, lx):
 		return
 	var tex: Texture2D = null
 	if not _tex_enemigos.is_empty():
 		tex = _tex_enemigos[indice % _tex_enemigos.size()]
-	_dibujar_sombra(centro, lado)
+	_dibujar_sombra(centro + Vector2(0, ly * 0.3), lx)
 	if tex:
 		var region := Rect2(_frame * TAM_MONSTRUO, 0, TAM_MONSTRUO, TAM_MONSTRUO)
-		draw_texture_rect_region(tex, _rect_cuadrado(centro, lado * 0.95), region)
+		draw_texture_rect_region(tex, _rect_cuadrado(centro - Vector2(0, lx * 0.26), lx * 0.9), region)
 	else:
-		draw_circle(centro, lado * 0.30, COLOR_ENEMIGO)
+		draw_circle(centro - Vector2(0, lx * 0.16), lx * 0.2, COLOR_ENEMIGO)
 		draw_string(
 			fuente,
-			centro + Vector2(-lado * 0.5, lado * 0.1),
+			centro + Vector2(-lx * 0.5, lx * 0.1),
 			"E%d" % (indice + 1),
 			HORIZONTAL_ALIGNMENT_CENTER,
-			lado,
-			int(lado * 0.24),
+			lx,
+			int(lx * 0.2),
 			COLOR_TEXTO
 		)
 	# Barra de vida (se mantiene siempre, con o sin sprites).
 	var ratio := clampf(float(e["hp"]) / float(e["hp_max"]), 0.0, 1.0)
 	var barra := Rect2(
-		origen + (pos + Vector2(0.12, 0.8)) * lado,
-		Vector2(lado * 0.76, lado * 0.1)
+		centro + Vector2(-lx * 0.35, lx * 0.28),
+		Vector2(lx * 0.7, maxf(2.0, lx * 0.08))
 	)
 	draw_rect(barra, Color(0.23, 0.11, 0.11))
 	draw_rect(Rect2(barra.position, Vector2(barra.size.x * ratio, barra.size.y)), Color(0.88, 0.39, 0.39))
 
 
-## NPC del pueblo: marcador dorado con un "!" para indicar que se puede hablar.
-func _dibujar_npc(npc: Dictionary, fuente: Font, lado: float, origen: Vector2) -> void:
-	var pos := Vector2(npc["pos"])
-	var centro := origen + (pos + Vector2(0.5, 0.5)) * lado
-	if not _visible(centro, lado):
+## NPC del pueblo: marcador con el color de su escuela y su inicial.
+func _dibujar_npc(npc: Dictionary, fuente: Font, lx: float, ly: float, origen: Vector2) -> void:
+	var pos := Vector2(npc["pos"]) + Vector2(0.5, 0.5)
+	var centro := _proyectar(pos.x, pos.y, lx, ly, origen)
+	if not _visible(centro, lx):
 		return
-	_dibujar_sombra(centro, lado)
-	draw_circle(centro, lado * 0.3, Color(0.85, 0.72, 0.35))
-	draw_circle(centro, lado * 0.3, Color(0.35, 0.28, 0.12), false, 2.0)
+	_dibujar_sombra(centro + Vector2(0, ly * 0.3), lx)
+	var color := Color(str(npc.get("color", "#e6c86e")))
+	var r := lx * 0.24
+	var arriba := centro - Vector2(0, lx * 0.16)
+	draw_circle(arriba, r, color)
+	draw_circle(arriba, r, Color(0.1, 0.1, 0.14), false, 2.0)
 	draw_string(
 		fuente,
-		centro + Vector2(-lado * 0.5, lado * 0.14),
-		"!",
+		arriba + Vector2(-lx * 0.5, lx * 0.1),
+		str(npc.get("nombre", "?")).substr(0, 1),
 		HORIZONTAL_ALIGNMENT_CENTER,
-		lado,
-		int(lado * 0.4),
-		Color(0.15, 0.12, 0.05)
+		lx,
+		int(lx * 0.3),
+		Color(0.1, 0.08, 0.04)
 	)
 
 
 # =====================================================================
-# Minimapa
+# Minimapa (vista ortogonal, se mantiene igual que antes)
 # =====================================================================
 
 ## Rectángulo del minimapa en la esquina superior derecha del Control.
@@ -645,26 +1051,42 @@ func _color_terreno(c: Vector2i) -> Color:
 			return Color(0.30, 0.36, 0.22)  # verde oscuro-marrón
 		"Pavimento", "Pavimento de ciudad", "Ciudad":  # "V"
 			return Color(0.70, 0.70, 0.73)  # gris claro
+		"Playa":
+			return Color(0.93, 0.86, 0.62)  # arena clara
+		"Puente":
+			return Color(0.55, 0.38, 0.22)  # madera
+		"Acantilado":
+			return Color(0.45, 0.44, 0.48)  # roca
 		"Hierba":
 			return Color(0.36, 0.58, 0.32)  # verde
 		_:
 			return Color(0.36, 0.58, 0.32)  # desconocido: verde hierba
 
 
-## Zona del mundo que se ve ahora en el tablero, en coordenadas de celda.
-func _rect_visible_mundo(lado: float, origen: Vector2) -> Rect2:
-	if lado <= 0.0:
+## Zona del mundo que se ve ahora en el tablero, en coordenadas de celda. En
+## isométrico la vista es un rombo: se devuelve su caja envolvente en celdas.
+func _rect_visible_mundo(lx: float, ly: float, origen: Vector2) -> Rect2:
+	if lx <= 0.0 or ly <= 0.0:
 		return Rect2()
-	var x0 := clampf(-origen.x / lado, 0.0, float(Mapas.ANCHO))
-	var y0 := clampf(-origen.y / lado, 0.0, float(Mapas.ALTO))
-	var x1 := clampf((size.x - origen.x) / lado, 0.0, float(Mapas.ANCHO))
-	var y1 := clampf((size.y - origen.y) / lado, 0.0, float(Mapas.ALTO))
-	return Rect2(x0, y0, maxf(0.0, x1 - x0), maxf(0.0, y1 - y0))
+	var p0 := _celda_flotante(Vector2.ZERO, lx, ly, origen)
+	var p1 := _celda_flotante(Vector2(size.x, 0), lx, ly, origen)
+	var p2 := _celda_flotante(Vector2(0, size.y), lx, ly, origen)
+	var p3 := _celda_flotante(Vector2(size.x, size.y), lx, ly, origen)
+	var minimo := Vector2(
+		minf(minf(p0.x, p1.x), minf(p2.x, p3.x)),
+		minf(minf(p0.y, p1.y), minf(p2.y, p3.y))
+	)
+	var maximo := Vector2(
+		maxf(maxf(p0.x, p1.x), maxf(p2.x, p3.x)),
+		maxf(maxf(p0.y, p1.y), maxf(p2.y, p3.y))
+	)
+	var mundo := Rect2(Vector2.ZERO, Vector2(Mapas.ANCHO, Mapas.ALTO))
+	return Rect2(minimo, maximo - minimo).intersection(mundo)
 
 
 ## Pinta el minimapa completo: terreno cacheado, área visible, enemigos vivos
 ## y jugador. Solo se llama con seguir_jugador activo (exploración).
-func _dibujar_minimapa(lado_tablero: float, origen_tablero: Vector2) -> void:
+func _dibujar_minimapa(lx: float, origen: Vector2) -> void:
 	var marco := _rect_minimapa()
 	if marco.size.x < 8.0 or marco.size.y < 8.0:
 		return
@@ -680,7 +1102,7 @@ func _dibujar_minimapa(lado_tablero: float, origen_tablero: Vector2) -> void:
 	var radio := clampf(minf(celda.x, celda.y) * 0.5, 1.8, 5.0)
 
 	# Área visible actual de la cámara: rectángulo continuo, no la rejilla entera.
-	var zona_visible := _rect_visible_mundo(lado_tablero, origen_tablero)
+	var zona_visible := _rect_visible_mundo(lx, _lado_y(lx), origen)
 	if zona_visible.size.x > 0.0 and zona_visible.size.y > 0.0:
 		var rect_cam := Rect2(interior.position + zona_visible.position * celda, zona_visible.size * celda)
 		draw_rect(rect_cam, Color(1.0, 0.95, 0.55, 0.16))
@@ -718,17 +1140,17 @@ func _celda_atlas(columna: int, fila: int) -> Rect2:
 	return Rect2(columna * PASO_ATLAS, fila * PASO_ATLAS, 16, 16)
 
 
-## Sombra elíptica bajo el personaje (se dibuja achatada sin deformar el sprite).
-func _dibujar_sombra(centro: Vector2, lado: float) -> void:
-	draw_set_transform(centro + Vector2(0, lado * 0.3), 0.0, Vector2(1.0, 0.4))
-	draw_circle(Vector2.ZERO, lado * 0.22, Color(0, 0, 0, 0.22))
+## Sombra elíptica a los pies del personaje (achatada, sin deformar el sprite).
+func _dibujar_sombra(centro: Vector2, lx: float) -> void:
+	draw_set_transform(centro, 0.0, Vector2(1.0, 0.4))
+	draw_circle(Vector2.ZERO, lx * 0.2, Color(0, 0, 0, 0.22))
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
-## Rectángulo cuadrado apoyado en la base de la celda (para árboles y rocas).
-func _rect_apoyado(esquina: Vector2, lado: float, escala: float) -> Rect2:
-	var tam := lado * escala
-	return Rect2(esquina + Vector2((lado - tam) * 0.5, lado - tam), Vector2(tam, tam))
+## Rectángulo cuadrado en pie apoyado en el centro del rombo (árboles y rocas).
+func _rect_en_pie(centro: Vector2, lx: float, escala: float) -> Rect2:
+	var tam := lx * escala
+	return Rect2(centro - Vector2(tam * 0.5, tam * 0.92), Vector2(tam, tam))
 
 
 ## Hash estable por celda: la variación del terreno no cambia entre redibujados.
@@ -760,14 +1182,16 @@ func _gui_input(event: InputEvent) -> void:
 			celda_clicada_derecha.emit(c)
 
 
+## Celda bajo un punto del Control: inversa de la proyección isométrica.
+## Se despejan x e y y se redondea hacia abajo para quedarse con la celda que
+## contiene el punto (u = x + fracción pertenece a la celda floor(u)).
 func _celda_en(p: Vector2) -> Vector2i:
-	var lado := _lado()
-	if lado <= 0.0:
+	var lx := _lado()
+	var ly := _lado_y(lx)
+	if lx <= 0.0:
 		return Vector2i(-1, -1)
-	var rel := p - _origen()
-	if rel.x < 0.0 or rel.y < 0.0:
-		return Vector2i(-1, -1)
-	var c := Vector2i(int(rel.x / lado), int(rel.y / lado))
-	if c.x >= Mapas.ANCHO or c.y >= Mapas.ALTO:
+	var f := _celda_flotante(p, lx, ly, _origen())
+	var c := Vector2i(floori(f.x), floori(f.y))
+	if c.x < 0 or c.y < 0 or c.x >= Mapas.ANCHO or c.y >= Mapas.ALTO:
 		return Vector2i(-1, -1)
 	return c
