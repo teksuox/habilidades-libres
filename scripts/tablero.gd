@@ -90,6 +90,7 @@ var seguir_jugador := false:
 		if is_inside_tree():
 			queue_redraw()
 var _tiempo := 0.0
+var _acumulado_redibujo := 0.0
 # Ruta del spritesheet idle del personaje elegido (la fija principal.gd).
 var ruta_jugador := RUTA_JUGADOR
 
@@ -151,10 +152,15 @@ func _process(delta: float) -> void:
 	else:
 		_tiempo_anim = 0.0
 		_frame = 1
-	# La hierba se mece, la cámara sigue al jugador y la caminata anima:
-	# en esos casos hay que redibujar cada frame.
-	if ambiente or seguir_jugador or caminando:
+	# Al caminar hace falta máxima fluidez; quieto basta con ~30 fps para
+	# la hierba mecida y los monstruos errantes.
+	if caminando:
 		queue_redraw()
+	elif ambiente or seguir_jugador:
+		_acumulado_redibujo += delta
+		if _acumulado_redibujo >= 1.0 / 30.0:
+			_acumulado_redibujo = 0.0
+			queue_redraw()
 
 
 # =====================================================================
@@ -353,8 +359,12 @@ func _draw() -> void:
 				_dibujar_suelo(c, lx, ly, origen)
 				_dibujar_decoracion(c, lx, ly, origen)
 				_dibujar_resaltados(c, lx, ly, origen)
-				draw_polyline(_rombo_cerrado(c, lx, ly, origen), COLOR_REJILLA, 1.0)
+				if not seguir_jugador:
+					draw_polyline(_rombo_cerrado(c, lx, ly, origen), COLOR_REJILLA, 1.0)
 		var lista: Array = entidades[d]
+		if lista.size() > 1:
+			# Orden fino dentro de la diagonal: lo que está más atrás, primero.
+			lista.sort_custom(func(a, b): return float(a["_d"]) < float(b["_d"]))
 		for e in lista:
 			_dibujar_entidad(e, fuente, lx, ly, origen)
 
@@ -409,7 +419,11 @@ func _cubos_entidades(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> A
 
 ## Inserta una entidad en el cubo de su profundidad.
 func _agregar_entidad(cubos: Array, profundidad: float, datos: Dictionary) -> void:
-	var i := clampi(int(floorf(profundidad)), 0, cubos.size() - 1)
+	# +1: el sprite se apoya en el borde frontal de su rombo, así que se dibuja
+	# después del suelo de su propia diagonal y no queda tapado al moverse.
+	var d := profundidad + 1.0
+	datos["_d"] = d
+	var i := clampi(int(floorf(d)), 0, cubos.size() - 1)
 	var cubo: Array = cubos[i]
 	cubo.append(datos)
 
@@ -494,9 +508,10 @@ func _color_base_suelo(tipo: String, c: Vector2i) -> Color:
 
 func _dibujar_suelo(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
 	var tipo := _tipo_suelo(c)
-	# Relleno base: asegura que los rombos encajen sin huecos entre vecinos
-	# (se agranda un 1 % para tapar posibles costuras de rasterizado).
-	draw_colored_polygon(_rombo_inset(c, lx, ly, origen, 1.01), _color_base_suelo(tipo, c))
+	# Relleno base solo cuando no habrá textura que cubra el rombo (fallback
+	# vectorial y terrenos sin tile): ahorra cientos de comandos por frame.
+	if not _terreno_texturizado(tipo):
+		draw_colored_polygon(_rombo_inset(c, lx, ly, origen, 1.01), _color_base_suelo(tipo, c))
 	match tipo:
 		"agua":
 			if _atlas_rogue:
@@ -539,8 +554,22 @@ func _dibujar_suelo(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
 			_detalle_acantilado(c, lx, ly, origen)
 		_:
 			_dibujar_textura_hierba(c, lx, ly, origen)
-			if ambiente:
+			# Solo una de cada tres celdas lleva matas: el efecto de viento se
+			# mantiene sin disparar el número de comandos de dibujo.
+			if ambiente and _hash_celda(c) % 3 == 0:
 				_dibujar_matas_y_flores(c, lx, ly, origen, _hash_celda(c), false)
+
+
+## ¿El terreno se pinta con una textura opaca que cubre el rombo entero?
+func _terreno_texturizado(tipo: String) -> bool:
+	match tipo:
+		"agua", "tierra":
+			return _atlas_rogue != null
+		"flores":
+			return _tex_flores != null
+		"hierba", "seto":
+			return _tex_hierba != null
+	return false
 
 
 ## Textura de hierba con variación determinista por celda (y fallback: queda el
@@ -584,7 +613,7 @@ func _textura_rombo(
 func _dibujar_matas_y_flores(
 		c: Vector2i, lx: float, ly: float, origen: Vector2, semilla: int, denso: bool
 ) -> void:
-	var cantidad := 3 if denso else 1
+	var cantidad := 2 if denso else 1
 	var tam := ly * 0.9
 	for i in cantidad:
 		var h := (semilla + i * 977) & 0x7fffffff
@@ -603,7 +632,7 @@ func _dibujar_mata(centro: Vector2, tam: float, fase: float) -> void:
 	var vaiven := sin(fase) * tam * 0.1
 	var color := Color(0.33, 0.6, 0.28, 0.95)
 	var ancho := maxf(1.0, tam * 0.05)
-	for i in 3:
+	for i in 2:
 		var dx := (float(i) - 1.0) * tam * 0.14
 		var alto := tam * (0.3 + 0.08 * float(i))
 		draw_line(
@@ -647,9 +676,9 @@ func _dibujar_decoracion(c: Vector2i, lx: float, ly: float, origen: Vector2) -> 
 		return
 	var h := _hash_celda(c)
 	# Matas y flores vectoriales que se mecen.
-	if h % 5 == 1:
+	if h % 9 == 1:
 		_dibujar_mata(_punto_rombo(c, _punto_celda(c, 11), lx, ly, origen), ly * 0.85, _fase(c, 13))
-	if h % 7 == 2:
+	if h % 11 == 2:
 		_dibujar_flor(
 			_punto_rombo(c, _punto_celda(c, 5), lx, ly, origen),
 			ly * 0.85,

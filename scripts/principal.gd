@@ -104,9 +104,11 @@ var _zona_actual := ""
 var vida_guardada := -1
 ## Velocidad de desplazamiento en celdas/segundo (deslizador del pueblo).
 var velocidad_celdas := VELOCIDAD_CELDAS
+var _tiempo_fps := 0.0
 
 var lbl_estado: Label
 var lbl_stats: Label
+var lbl_fps: Label
 var caja_habilidades: VBoxContainer
 var botones_habilidad: Dictionary = {}
 var registro: RichTextLabel
@@ -152,6 +154,13 @@ func _process(delta: float) -> void:
 
 	_actualizar_enemigos_errantes(delta)
 	tablero.enemigos_visuales = _enemigos_visual
+
+	# Contador de FPS (se refresca 4 veces por segundo).
+	_tiempo_fps += delta
+	if _tiempo_fps >= 0.25:
+		_tiempo_fps = 0.0
+		if lbl_fps:
+			lbl_fps.text = "FPS: %d" % Engine.get_frames_per_second()
 	_comprobar_zona()
 
 
@@ -907,6 +916,10 @@ func _construir_pueblo() -> void:
 	lbl_stats.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	panel.add_child(lbl_stats)
 
+	lbl_fps = Label.new()
+	lbl_fps.modulate = Color(0.7, 0.75, 0.85)
+	panel.add_child(lbl_fps)
+
 	panel.add_child(HSeparator.new())
 
 	var ayuda := Label.new()
@@ -1457,6 +1470,7 @@ func _descartar_pueblo() -> void:
 	tablero = null
 	lbl_estado = null
 	lbl_stats = null
+	lbl_fps = null
 	registro = null
 	_destino = Vector2i(-1, -1)
 	_raton_presionado = false
