@@ -844,6 +844,30 @@ func _reiniciar_mundo() -> void:
 	guia["pos"] = _hueco_cercano(Mapas.JUGADOR_INICIO, ocupadas)
 	ocupadas[guia["pos"]] = true
 	mundo_npcs.append(guia)
+	# Villanos decorativos: pícaros, guardias, mascotas callejeras y tahúres
+	# repartidos por la ciudad. Se anclan a puntos transitables de la plaza y del
+	# mercado y cada uno toma el primer hueco libre a su alrededor sin pisar al
+	# jugador, a los maestros, a la Sanadora, a la Guía ni los spawns de enemigos
+	# (que se crean más abajo en esta misma función).
+	for spawn in Mapas.ENEMIGOS_INICIO:
+		ocupadas[spawn] = true
+	var anclas_villanos := [
+		Vector2i(40, 30),  # Plaza Mayor (fuente-estatua)
+		Vector2i(52, 39),  # Mercado Mayor
+		Vector2i(30, 23),  # Plaza de los Maestros
+		Vector2i(40, 14),  # avenida norte
+		Vector2i(40, 45),  # avenida sur
+		Vector2i(20, 30),  # avenida oeste
+		Vector2i(58, 30),  # avenida este
+		Vector2i(36, 34),  # borde suroeste de la Plaza Mayor
+		Vector2i(45, 35),  # entrada noroeste del mercado
+	]
+	for indice in Npcs.VILLANOS.size():
+		var villano: Dictionary = Npcs.VILLANOS[indice].duplicate(true)
+		var ancla: Vector2i = anclas_villanos[indice % anclas_villanos.size()]
+		villano["pos"] = _hueco_cercano(ancla, ocupadas)
+		ocupadas[villano["pos"]] = true
+		mundo_npcs.append(villano)
 	_pos_continua = Vector2(mundo_pos)
 	_celda_logica_vista = mundo_pos
 	_camino = []
@@ -1547,6 +1571,11 @@ func _on_celda_derecha_pueblo(c: Vector2i) -> void:
 					_mostrar_escuela(npc)
 				"sanadora":
 					_curar_en_pueblo()
+				"villano":
+					_mostrar_caja_texto(
+						str(npc.get("nombre", "Villano")),
+						str(npc.get("saludo", "Te mira de reojo y no dice nada."))
+					)
 				_:
 					_log(str(npc.get("mensaje", "No tiene nada que decir.")))
 			return

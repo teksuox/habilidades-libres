@@ -930,7 +930,10 @@ func _tipo_suelo(c: Vector2i) -> String:
 		"Agua":
 			return "agua"
 		"Camino":
-			return "tierra"
+			# Las calles del mundo también son de piedra, como en Astrub:
+			# comparten el pavimento de la ciudad (la variación por celda y la
+			# junta cálida las diferencian sin otro tipo de suelo).
+			return "pavimento"
 		"Flores":
 			return "flores"
 		"Seto":
@@ -957,6 +960,22 @@ func _tipo_suelo(c: Vector2i) -> String:
 			return "hierba"
 
 
+# Paleta de la calzada de piedra al estilo de Astrub: losas de beige cálido,
+# junta marrón desaturada y toques de musgo. El tono de cada losa sale del hash
+# de la celda, así que la calle nunca repite el mismo patrón.
+const PAV_TONOS := [
+	Color(0.85, 0.8, 0.68),
+	Color(0.8, 0.74, 0.61),
+	Color(0.88, 0.83, 0.72),
+	Color(0.76, 0.7, 0.57),
+	Color(0.82, 0.77, 0.65),
+	Color(0.78, 0.75, 0.68),
+]
+const PAV_JUNTA := Color(0.53, 0.47, 0.37)
+const PAV_LUZ := Color(1.0, 0.97, 0.88, 0.2)
+const PAV_MUSGO := Color(0.44, 0.52, 0.28, 0.5)
+
+
 ## Color base del rombo (fallback vectorial y fondo bajo las texturas).
 func _color_base_suelo(tipo: String, c: Vector2i) -> Color:
 	match tipo:
@@ -977,7 +996,8 @@ func _color_base_suelo(tipo: String, c: Vector2i) -> Color:
 		"pantano":
 			return Color(0.24, 0.3, 0.18)
 		"pavimento":
-			return Color(0.56, 0.56, 0.6)
+			# Junta cálida de la calzada: es el fondo que asoma entre las losas.
+			return PAV_JUNTA
 		"puente":
 			return Color(0.5, 0.35, 0.2)
 		"acantilado":
@@ -1038,6 +1058,47 @@ func _dibujar_suelo(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
 			# mantiene sin disparar el número de comandos de dibujo.
 			if ambiente and _hash_celda(c) % 3 == 0:
 				_dibujar_matas_y_flores(c, lx, ly, origen, _hash_celda(c), false)
+	# Sombra de las fachadas vecinas sobre la calle: va al final para quedar
+	# encima del terreno de esta celda.
+	_sombra_edificios_vecinos(c, lx, ly, origen)
+
+
+## Sombra difusa de los edificios colindantes sobre la calle: si hay una casa al
+## oeste o al norte, su fachada frontal (+x / +y) vierte una franja suave sobre
+## el borde de este rombo. Se pinta en el caché del suelo (sin coste por frame)
+## y nunca tapa las paredes del edificio.
+func _sombra_edificios_vecinos(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
+	var oeste := (
+		_en_tablero(c + Vector2i.LEFT)
+		and str(Mapas.tipo_en(c + Vector2i.LEFT)["nombre"]) == "Casa"
+	)
+	var norte := (
+		_en_tablero(c + Vector2i.UP)
+		and str(Mapas.tipo_en(c + Vector2i.UP)["nombre"]) == "Casa"
+	)
+	if not oeste and not norte:
+		return
+	var tono := Color(0.16, 0.13, 0.09)
+	# Tres franjas de anchura decreciente y alfa creciente: el borde queda
+	# difuminado hacia la calle en vez de una línea de contacto dura.
+	for i in 3:
+		var a := 0.18 - float(i) * 0.055
+		var alfa := 0.035 + float(i) * 0.015
+		var color := Color(tono.r, tono.g, tono.b, alfa)
+		if oeste:
+			draw_colored_polygon(PackedVector2Array([
+				_punto_rombo(c, Vector2(0.0, 0.0), lx, ly, origen),
+				_punto_rombo(c, Vector2(0.0, 1.0), lx, ly, origen),
+				_punto_rombo(c, Vector2(a, 1.0), lx, ly, origen),
+				_punto_rombo(c, Vector2(a, 0.0), lx, ly, origen),
+			]), color)
+		if norte:
+			draw_colored_polygon(PackedVector2Array([
+				_punto_rombo(c, Vector2(0.0, 0.0), lx, ly, origen),
+				_punto_rombo(c, Vector2(1.0, 0.0), lx, ly, origen),
+				_punto_rombo(c, Vector2(1.0, a), lx, ly, origen),
+				_punto_rombo(c, Vector2(0.0, a), lx, ly, origen),
+			]), color)
 
 
 ## ¿El terreno se pinta con una textura opaca que cubre el rombo entero?
@@ -1301,12 +1362,103 @@ func _detalle_pantano(c: Vector2i, lx: float, ly: float, origen: Vector2) -> voi
 		draw_colored_polygon(_rombo_inset(c, lx, ly, origen, 0.45), Color(0.15, 0.3, 0.3, 0.55))
 
 
-## Pavimento: junta diagonal ocasional y brillo interior.
+## Ruido determinista 0..1 a partir del hash de celda y una sal: reparte
+## tamaños y tonos de las losas sin depender del orden de dibujo.
+func _ruido(semilla: int, sal: int) -> float:
+	var h := (semilla + sal * 0x9E3779B1) & 0x7fffffff
+	h = ((h ^ (h >> 15)) * 0x85EBCA6B) & 0x7fffffff
+	h = (h ^ (h >> 13)) & 0x7fffffff
+	return float(h & 0xFFFF) / 65535.0
+
+
+## Pavimento de piedra al estilo de Astrub: losas irregulares de beige cálido
+## con juntas oscuras sutiles, algún canto iluminado, grietas, musgo y matas de
+## hierba entre las piedras. Todo sale del hash de la celda (determinista y sin
+## repetir patrón) y las losas desbordan un poco el rombo para que no se lea la
+## cuadrícula de celdas. El fondo de junta ya lo pinta _dibujar_suelo.
 func _detalle_pavimento(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
-	draw_colored_polygon(_rombo_inset(c, lx, ly, origen, 0.82), Color(1, 1, 1, 0.05))
-	if _hash_celda(c) % 5 == 0:
-		var r := _rombo(c, lx, ly, origen)
-		draw_line(r[0], r[2], Color(0.35, 0.35, 0.38, 0.6), 1.0)
+	var h := _hash_celda(c)
+	# Con celdas pequeñas (mapa completo) el detalle fino no se distingue y
+	# multiplicaría comandos de dibujo: menos filas y sin adornos.
+	var fino := lx >= 30.0
+	var filas := 3 if fino else 2
+	var junta := 0.022 if fino else 0.03
+	# La mitad de las celdas giran el despiece: dos tramas de losas distintas.
+	var giro := (h & 1) == 1
+	for fila in filas:
+		# Límites de fila irregulares que se salen de la celda y tapan la
+		# costura con las vecinas.
+		var va := (
+			-0.05 if fila == 0
+			else float(fila) / float(filas) + (_ruido(h, fila * 7) - 0.5) * 0.09
+		)
+		var vb := (
+			1.05 if fila == filas - 1
+			else float(fila + 1) / float(filas) + (_ruido(h, fila * 7 + 1) - 0.5) * 0.09
+		)
+		# Hilada a matajunta: cada fila empieza desplazada de forma distinta.
+		var u := -0.05 - _ruido(h, fila * 13 + 3) * 0.18
+		var k := 0
+		while u < 1.05 and k < 6:
+			var ub := minf(u + 0.3 + _ruido(h, fila * 19 + k * 5 + 2) * 0.3, 1.05)
+			# La última losa de la hilada puede quedar recortada a casi nada:
+			# un quad con lados cruzados rompe la triangulación, así que se
+			# descarta y la hilada termina.
+			if ub - u > junta * 2.0 + 0.02 and vb - va > junta * 2.0 + 0.02:
+				var pa := Vector2(u + junta, va + junta)
+				var pb := Vector2(ub - junta, va + junta)
+				var pc := Vector2(ub - junta, vb - junta)
+				var pd := Vector2(u + junta, vb - junta)
+				if giro:
+					pa = Vector2(pa.y, pa.x)
+					pb = Vector2(pb.y, pb.x)
+					pc = Vector2(pc.y, pc.x)
+					pd = Vector2(pd.y, pd.x)
+				var poli := PackedVector2Array([
+					_punto_rombo(c, pa, lx, ly, origen),
+					_punto_rombo(c, pb, lx, ly, origen),
+					_punto_rombo(c, pc, lx, ly, origen),
+					_punto_rombo(c, pd, lx, ly, origen),
+				])
+				var tono: Color = PAV_TONOS[(h + fila * 31 + k * 17) % PAV_TONOS.size()]
+				# Ninguna losa es igual a otra: varía su luminosidad un poco.
+				tono = tono.lightened((_ruido(h, fila * 41 + k * 7 + 5) - 0.5) * 0.08)
+				draw_colored_polygon(poli, tono)
+				if fino:
+					# Bisel claro en los cantos que miran arriba y grieta ocasional.
+					if (h + fila * 3 + k) % 3 == 0:
+						draw_line(poli[0], poli[1], PAV_LUZ, 1.0)
+						draw_line(poli[0], poli[3], PAV_LUZ, 1.0)
+					if (h + fila * 5 + k * 11) % 7 == 0:
+						var m := _punto_rombo(
+							c, Vector2((u + ub) * 0.5, (va + vb) * 0.5), lx, ly, origen
+						)
+						draw_line(
+							m, m + Vector2(lx * 0.05, ly * 0.04),
+							PAV_JUNTA.darkened(0.2), 1.0
+						)
+						draw_line(
+							m + Vector2(lx * 0.05, ly * 0.04),
+							m + Vector2(lx * 0.02, ly * 0.1),
+							PAV_JUNTA.darkened(0.2), 1.0
+						)
+			u = ub
+			k += 1
+	# Matas de hierba y musgo entre las piedras, en algunas celdas. La fase es
+	# fija (no depende de _tiempo): así el caché por sectores es determinista.
+	if fino and h % 4 == 0:
+		var p := Vector2(0.2 + _ruido(h, 11) * 0.6, 0.2 + _ruido(h, 12) * 0.6)
+		_dibujar_mata(
+			_punto_rombo(c, p, lx, ly, origen), ly * 0.55, float(h % 628) / 100.0
+		)
+	if fino and h % 6 == 0:
+		var q := Vector2(0.12 + _ruido(h, 21) * 0.7, 0.12 + _ruido(h, 22) * 0.7)
+		draw_colored_polygon(PackedVector2Array([
+			_punto_rombo(c, q, lx, ly, origen),
+			_punto_rombo(c, q + Vector2(0.12, 0.03), lx, ly, origen),
+			_punto_rombo(c, q + Vector2(0.08, 0.1), lx, ly, origen),
+			_punto_rombo(c, q + Vector2(-0.02, 0.07), lx, ly, origen),
+		]), PAV_MUSGO)
 
 
 ## Puente de madera: tablones paralelos a una de las diagonales.
@@ -1395,7 +1547,7 @@ func _dibujar_penasco(centro: Vector2, lx: float, ly: float, semilla: int, grand
 ## Árbol de 2.55-3.1 lx de alto con la silueta de su zona (frondoso, conífera,
 ## palmera o retorcido) y tronco de 0.15-0.25 lx, como la referencia medida.
 func _dibujar_arbol(centro: Vector2, lx: float, ly: float, semilla: int, suelo: String) -> void:
-	_dibujar_sombra(centro + Vector2(0, ly * 0.22), lx, 0.3)
+	_dibujar_sombra(centro + Vector2(0, ly * 0.22), lx, 0.38)
 	var base := centro + Vector2(0, ly * 0.3)
 	var alto := lx * (2.55 + float(semilla % 6) * 0.11)
 	match suelo:
@@ -1708,6 +1860,23 @@ func _dibujar_edificio_banda(e: Dictionary, lx: float, origen: Vector2) -> void:
 	var lx_c := _lx_cache(lx)
 	if float(e.get("lx", 0.0)) != lx_c:
 		_construir_sopa_banda(e, lx_c)
+	# Sombra de contacto del edificio: una sola vez, en su banda trasera. Las
+	# paredes que se dibujan después la tapan donde apoyan y solo asoma su
+	# borde difuso sobre la calle.
+	var bandas: Array = _bandas_edificios[indice]
+	if int(e["banda"]) == int(bandas[0]["banda"]):
+		var ed: Dictionary = _edificios[indice]
+		var minimo: Vector2i = ed["min"]
+		var maximo: Vector2i = ed["max"]
+		var puerta: Vector2i = ed["puerta"]
+		var ly := _lado_y(lx)
+		# Centrada en la esquina frontal del solar: la mitad trasera queda
+		# bajo las paredes y la delantera se derrama suave sobre la calle.
+		var pie := _proyectar(float(puerta.x) + 1.0, float(puerta.y) + 1.0, lx, ly, origen)
+		var ancho := (
+			float(maximo.x - minimo.x + 1) + float(maximo.y - minimo.y + 1)
+		) * lx * 0.25
+		_sombra_suave(pie + Vector2(0, ly * 0.4), ancho * 0.6, 0.24 * alfa, 0.32)
 	var colores: PackedColorArray = e["colores"]
 	if alfa < 0.999:
 		# Edificio atenuado porque tapa al jugador: se escala el alfa de la copia
@@ -3874,11 +4043,37 @@ func _celda_atlas(columna: int, fila: int) -> Rect2:
 	return Rect2(columna * PASO_ATLAS, fila * PASO_ATLAS, 16, 16)
 
 
-## Sombra elíptica a los pies del personaje (achatada, sin deformar el sprite).
-## `radio` es la fracción de lx que ocupa: crece con los sprites más grandes.
+## Color de las sombras: marrón cálido muy oscuro, no negro puro, para que se
+## integre con la paleta beige del suelo de Astrub.
+const COLOR_SOMBRA := Color(0.16, 0.13, 0.09)
+
+
+## Sombra de contacto difusa a los pies de un objeto (elipse achatada, sin
+## deformar el sprite). `radio` es la fracción de lx de la parte opaca: crece
+## con los sprites más grandes.
 func _dibujar_sombra(centro: Vector2, lx: float, radio := 0.2) -> void:
-	draw_set_transform(centro, 0.0, Vector2(1.0, 0.4))
-	draw_circle(Vector2.ZERO, lx * radio, Color(0, 0, 0, 0.22))
+	_sombra_suave(centro, lx * radio, 0.11)
+
+
+## Elipse de sombra suave: tres círculos concéntricos bajo una única
+## transformación achatada. El alfa decrece hacia fuera, así el borde queda
+## difuso en vez de un disco de contorno duro.
+func _sombra_suave(centro: Vector2, radio: float, alfa: float, achatado := 0.4) -> void:
+	if radio <= 0.0 or alfa <= 0.0:
+		return
+	draw_set_transform(centro, 0.0, Vector2(1.0, achatado))
+	draw_circle(
+		Vector2.ZERO, radio * 1.6,
+		Color(COLOR_SOMBRA.r, COLOR_SOMBRA.g, COLOR_SOMBRA.b, alfa * 0.4)
+	)
+	draw_circle(
+		Vector2.ZERO, radio * 1.15,
+		Color(COLOR_SOMBRA.r, COLOR_SOMBRA.g, COLOR_SOMBRA.b, alfa * 0.68)
+	)
+	draw_circle(
+		Vector2.ZERO, radio * 0.72,
+		Color(COLOR_SOMBRA.r, COLOR_SOMBRA.g, COLOR_SOMBRA.b, alfa)
+	)
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 

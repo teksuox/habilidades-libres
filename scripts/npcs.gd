@@ -17,6 +17,10 @@ extends RefCounted
 ##     filtrada por su escuela (`Npcs.por_escuela(...)` + Datos.HECHIZOS).
 ##   - El clic derecho sobre el NPC de tipo "build" abre la pantalla completa
 ##     de habilidades/aptitudes.
+##   - VILLANOS son NPCs decorativos de la ciudad (tipo "villano"): solo
+##     muestran un saludo corto en una caja de diálogo al hacer clic derecho.
+##     principal.gd los reparte por huecos libres alrededor de la plaza y del
+##     mercado con `_hueco_cercano`.
 ##   - tablero.gd dibuja cada NPC con su "color" e "icono" (un glifo textual).
 ##
 ## Campos de cada NPC:
@@ -171,6 +175,111 @@ const NPCS := [
 		"descripcion": "Abre la pantalla completa de habilidades y aptitudes.",
 		"consejo": "Combina escuelas: las sinergias dan bonos al empezar el combate.",
 		"offset": Vector2i(0, 3),
+	},
+]
+
+
+## Villanos decorativos de la ciudad (tipo "villano"): pícaros, guardias
+## corruptos, mascotas callejeras y tahúres que dan vida a las calles al estilo
+## de una capital comercial. No abren menús ni combate: al hacer clic derecho
+## muestran su "saludo" en la caja de diálogo genérica.
+##
+## Los sprites salen de categorías variadas de PIPOYA FREE RPG Character
+## Sprites 32x32 (Other, Soldier, Animal, Male y Female) y se copiaron a
+## assets/pipoya/npcs/ con nombres normalizados villano_01.png … villano_09.png.
+## La carpeta "Japanese school characters" del paquete está vacía, así que no
+## hay sprites de esa categoría. Todos los spritesheets son de 96x128 (3x4
+## fotogramas), igual que el resto de NPCs.
+##
+## Campos de cada villano:
+##   id      identificador único
+##   nombre  nombre propio con guiño humorístico
+##   tipo    siempre "villano" (lo usa el match de interacción)
+##   color   color de respaldo si la textura no carga
+##   icono   glifo de respaldo
+##   archivo ruta res:// del spritesheet de Pipoya
+##   saludo  frase corta que muestra la caja de diálogo
+const VILLANOS := [
+	{
+		"id": "villano_01",
+		"nombre": "Timo el Carterista",
+		"tipo": "villano",
+		"color": "#8a6ad8",
+		"icono": "☠",
+		"archivo": "res://assets/pipoya/npcs/villano_01.png",
+		"saludo": "¿Un autógrafo? Mejor un bolsillo descuidado.",
+	},
+	{
+		"id": "villano_02",
+		"nombre": "Mascahuesos",
+		"tipo": "villano",
+		"color": "#b08a4a",
+		"icono": "☠",
+		"archivo": "res://assets/pipoya/npcs/villano_02.png",
+		"saludo": "Grrr... digo, buenas tardes. ¿Tienes algo de comer?",
+	},
+	{
+		"id": "villano_03",
+		"nombre": "Sargento Clang",
+		"tipo": "villano",
+		"color": "#c04a4a",
+		"icono": "☠",
+		"archivo": "res://assets/pipoya/npcs/villano_03.png",
+		"saludo": "¡Circule! Aquí no se estacionan las dudas.",
+	},
+	{
+		"id": "villano_04",
+		"nombre": "Cabo Púa",
+		"tipo": "villano",
+		"color": "#c07a3a",
+		"icono": "☠",
+		"archivo": "res://assets/pipoya/npcs/villano_04.png",
+		"saludo": "Yo vigilo la puerta. Tú vigila tu bolsa.",
+	},
+	{
+		"id": "villano_05",
+		"nombre": "Doña Musaraña",
+		"tipo": "villano",
+		"color": "#7a7a8a",
+		"icono": "☠",
+		"archivo": "res://assets/pipoya/npcs/villano_05.png",
+		"saludo": "Miau. Si me das pescado, finjo no verte.",
+	},
+	{
+		"id": "villano_06",
+		"nombre": "Canelo el Pulgoso",
+		"tipo": "villano",
+		"color": "#b08a4a",
+		"icono": "☠",
+		"archivo": "res://assets/pipoya/npcs/villano_06.png",
+		"saludo": "¡Guau! ¿Ese hueso es tuyo o de nadie?",
+	},
+	{
+		"id": "villano_07",
+		"nombre": "El Susurrador",
+		"tipo": "villano",
+		"color": "#5a4a7a",
+		"icono": "☠",
+		"archivo": "res://assets/pipoya/npcs/villano_07.png",
+		"saludo": "Psst... todo lo que oyes aquí tiene un precio.",
+	},
+	{
+		"id": "villano_08",
+		"nombre": "Nieve la Contrabandista",
+		"tipo": "villano",
+		"color": "#4a8ac0",
+		"icono": "☠",
+		"archivo": "res://assets/pipoya/npcs/villano_08.png",
+		"saludo": "Llevo cosas que no preguntes de dónde salen.",
+	},
+	{
+		"id": "villano_09",
+		"nombre": "Rengo el Tahúr",
+		"tipo": "villano",
+		"color": "#7a5a3a",
+		"icono": "☠",
+		"archivo": "res://assets/pipoya/npcs/villano_09.png",
+		"saludo": "¿Una mano de cartas? Te dejo ganar la primera.",
 	},
 ]
 
