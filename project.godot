@@ -1,0 +1,23 @@
+; Engine configuration file.
+; Prototipo de RPG táctico inspirado en el combate de Wakfu,
+; con habilidades elegibles libremente (sin clases ni profesiones).
+
+config_version=5
+
+[application]
+
+config/name="Habilidades Libres - Prototipo"
+run/main_scene="res://escenas/principal.tscn"
+config/features=PackedStringArray("4.6", "GL Compatibility")
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=800
+window/stretch/mode="canvas_items"
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+textures/canvas_textures/default_texture_filter=0

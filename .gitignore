@@ -1,0 +1,9 @@
+﻿# Caché de importación de Godot
+.godot/
+
+# Pack grande que ya no usa el juego (se conserva solo en local)
+assets/ninja-adventure-asset-pack/
+
+# Exportaciones y temporales
+export/
+*.tmp
