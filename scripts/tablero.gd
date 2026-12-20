@@ -211,10 +211,11 @@ var _sopa_indices := PackedInt32Array()
 # indexadas por banda diagonal.
 var _obst_cache_origen: Dictionary = {}
 var _obst_por_banda: Dictionary = {}
-# Props decorativos (faroles, bancos, barriles, cajones, vallas, macetas y
-# estatuas) repartidos junto a edificios y plazas: se calculan una vez porque
-# el mapa es estático y se indexan por banda como los obstáculos. Nunca
-# bloquean el paso: son puro adorno con su propia profundidad.
+# Props decorativos (antorchas, faroles, estandartes, puestos, bancos,
+# barriles, cajones, vallas, macetas y estatuas) repartidos junto a edificios y
+# plazas: se calculan una vez porque el mapa es estático y se indexan por banda
+# como los obstáculos. Nunca bloquean el paso: son puro adorno con su propia
+# profundidad.
 var _props_listos := false
 var _props_por_banda: Dictionary = {}
 # Cubos por diagonal reutilizados entre redibujados (se vacían, no se recrean).
@@ -739,9 +740,12 @@ func _cubos_entidades(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> A
 	# Visibilidad antes que el tipo de terreno: descarta casi todo el mapa con
 	# la cámara activa.
 	objetos += _agregar_bandas_visibles(cubos, _obst_por_banda, b0, b1, margen_alto, lx, ly, origen)
-	# Props decorativos junto a edificios y plazas, con su profundidad propia.
+	# Props decorativos junto a edificios y plazas, con su profundidad propia y
+	# culling por sectores (desaparecen cuando su chunk sale de la vista).
 	_asegurar_props()
-	objetos += _agregar_bandas_visibles(cubos, _props_por_banda, b0, b1, margen_alto, lx, ly, origen)
+	objetos += _agregar_bandas_visibles(
+		cubos, _props_por_banda, b0, b1, margen_alto, lx, ly, origen, true
+	)
 
 	# Jugador (posición continua si hay visuales). Margen amplio: el sprite es
 	# más alto que una celda y no debe aparecer cortado en el borde de la vista.
@@ -821,10 +825,14 @@ func _agregar_entidad(cubos: Array, profundidad: float, datos: Dictionary) -> vo
 
 
 ## Recorre las bandas diagonales [b0, b1] de un índice celda -> entidades y
-## agrega las que caen dentro de la vista y del margen. Devuelve cuántas.
+## agrega las que caen dentro de la vista y del margen. Con
+## `solo_sectores_visibles` además exige que el sector de la celda esté en la
+## vista (lo usan los props para desaparecer con el culling de chunks).
+## Devuelve cuántas.
 func _agregar_bandas_visibles(
 		cubos: Array, indice: Dictionary, b0: int, b1: int,
-		margen: Rect2i, lx: float, ly: float, origen: Vector2
+		margen: Rect2i, lx: float, ly: float, origen: Vector2,
+		solo_sectores_visibles := false
 ) -> int:
 	var puestas := 0
 	for b in range(b0, b1 + 1):
@@ -833,6 +841,8 @@ func _agregar_bandas_visibles(
 			continue
 		for datos in lista:
 			var c: Vector2i = datos["celda"]
+			if solo_sectores_visibles and not _sector_visible(c):
+				continue
 			if not margen.has_point(c):
 				continue
 			if not _rombo_visible(c, lx, ly, origen):
@@ -2060,21 +2070,32 @@ func _caja_edificio(ed: Dictionary, lx: float, ly: float, origen: Vector2) -> Re
 
 
 # =====================================================================
-# Props decorativos: faroles, bancos, barriles, cajones, vallas, macetas y
-# estatuas junto a edificios y plazas (nunca bloquean el paso)
+# Props decorativos: antorchas, faroles, estandartes, puestos, bancos,
+# barriles, cajones, vallas, macetas y estatuas junto a edificios y plazas
+# (nunca bloquean el paso)
 # =====================================================================
 
 # Tope por tipo: acota el coste de dibujo al explorar el mapa entero.
 const PROP_CAP := {
-	"farol": 16, "banco": 14, "barril": 18, "cajon": 16,
-	"maceta": 20, "valla": 12, "estatua": 4,
+	"antorcha": 18, "farol": 14, "estandarte": 12, "puesto": 12,
+	"banco": 14, "barril": 18, "cajon": 16,
+	"maceta": 20, "valla": 14, "estatua": 4,
 }
+# Presupuesto por sector de CHUNK x CHUNK celdas: como mucho 4 props en total
+# (2 junto a edificios y 2 más en el pavimento) para que la densidad no crezca
+# con el mapa y el coste por frame quede acotado al explorar.
+const PROPS_POR_SECTOR := 4
+const PROPS_EDIFICIO_POR_SECTOR := 2
+# Una celda de pavimento de cada PROP_CADA puede llevar prop (hash estable).
+const PROP_CADA := 5
 
 
-## Calcula una sola vez los props estáticos: junto a cada edificio (farol pegado
-## a la puerta y adorno variado en las calles adyacentes) y en las plazas de
-## pavimento (estatuas, bancos, macetas...). Se indexan por banda diagonal como
-## los obstáculos, así que cada uno tiene su propia profundidad.
+## Calcula una sola vez los props estáticos: junto a cada edificio (antorcha o
+## farol pegado a la puerta y adorno variado en las calles adyacentes) y en las
+## plazas de pavimento (estandartes, puestos, bancos...). Se indexan por banda
+## diagonal como los obstáculos, así que cada uno tiene su propia profundidad.
+## Solo se usan celdas transitables: ni agua, ni casas, ni árboles, ni setos ni
+## rocas. Son decorativos: nunca bloquean el paso.
 func _asegurar_props() -> void:
 	if _props_listos:
 		return
@@ -2082,6 +2103,8 @@ func _asegurar_props() -> void:
 	_asegurar_edificios()
 	var ocupados := {}
 	var cuenta := {}
+	# Props por sector de streaming: la densidad no crece con el mapa.
+	var por_sector := {}
 	# 1) Alrededor de cada edificio: vecinos libres y transitables del solar.
 	for i in _edificios.size():
 		var ed: Dictionary = _edificios[i]
@@ -2103,31 +2126,47 @@ func _asegurar_props() -> void:
 				break
 			if ocupados.has(n):
 				continue  # un vecino compartido por dos celdas del solar aparece dos veces
+			if int(por_sector.get(_sector_de(n), 0)) >= PROPS_EDIFICIO_POR_SECTOR:
+				continue
 			var h := _hash_celda(n)
 			var tipo := ""
 			if absi(n.x - puerta.x) + absi(n.y - puerta.y) <= 1:
-				tipo = "farol" if h % 2 == 0 else "maceta"
-			else:
-				match h % 12:
-					0, 1, 2:
-						tipo = "barril"
-					3, 4:
-						tipo = "cajon"
-					5, 6:
+				match h % 4:
+					0:
+						tipo = "antorcha"
+					1:
 						tipo = "maceta"
-					7, 8:
-						tipo = "valla"
-					9:
-						tipo = "banco"
-					10:
+					2:
 						tipo = "farol"
 					_:
+						tipo = "estandarte"
+			else:
+				match h % 14:
+					0, 1:
+						tipo = "barril"
+					2, 3:
+						tipo = "cajon"
+					4, 5:
+						tipo = "maceta"
+					6, 7:
+						tipo = "valla"
+					8:
+						tipo = "banco"
+					9:
+						tipo = "antorcha"
+					10:
+						tipo = "farol"
+					11:
+						tipo = "estandarte"
+					12:
+						tipo = "puesto"
+					_:
 						tipo = ""
-			if tipo == "" or int(cuenta.get(tipo, 0)) >= int(PROP_CAP[tipo]):
+			if tipo == "" or not _hay_hueco_prop(tipo, cuenta):
 				continue
-			_pintar_prop(n, tipo, h, ocupados, cuenta)
+			_pintar_prop(n, tipo, h, ocupados, cuenta, por_sector)
 			puestos += 1
-	# 2) Plazas y calles de pavimento: reparto determinista con topes.
+	# 2) Plazas y calles de pavimento: una celda de cada PROP_CADA, con topes.
 	for y in Mapas.ALTO:
 		for x in Mapas.ANCHO:
 			var c := Vector2i(x, y)
@@ -2138,24 +2177,37 @@ func _asegurar_props() -> void:
 			if str(Mapas.tipo_en(c)["nombre"]) != "Pavimento":
 				continue
 			var h := _hash_celda(c)
-			var tipo := ""
-			if h % 173 == 7:
-				tipo = "estatua"
-			elif h % 47 == 3:
-				tipo = "banco"
-			elif h % 31 == 5:
-				tipo = "maceta"
-			elif h % 29 == 11:
-				tipo = "farol"
-			elif h % 53 == 9:
-				tipo = "valla"
-			elif h % 67 == 1:
-				tipo = "barril"
-			elif h % 71 == 13:
-				tipo = "cajon"
-			if tipo == "" or int(cuenta.get(tipo, 0)) >= int(PROP_CAP[tipo]):
+			if h % PROP_CADA != 0:
 				continue
-			_pintar_prop(c, tipo, h, ocupados, cuenta)
+			if int(por_sector.get(_sector_de(c), 0)) >= PROPS_POR_SECTOR:
+				continue
+			var tipo := ""
+			match (h >> 5) % 24:
+				0, 1:
+					tipo = "antorcha"
+				2, 3:
+					tipo = "estandarte"
+				4, 5:
+					tipo = "maceta"
+				6, 7, 8:
+					tipo = "barril"
+				9, 10:
+					tipo = "cajon"
+				11:
+					tipo = "valla"
+				12, 13:
+					tipo = "banco"
+				14, 15:
+					tipo = "puesto"
+				16:
+					tipo = "farol"
+				17:
+					tipo = "estatua"
+				_:
+					tipo = ""
+			if tipo == "" or not _hay_hueco_prop(tipo, cuenta):
+				continue
+			_pintar_prop(c, tipo, h, ocupados, cuenta, por_sector)
 	# 3) Índice por banda diagonal (x + y), como los obstáculos.
 	for c in ocupados:
 		var datos: Dictionary = ocupados[c]
@@ -2165,13 +2217,39 @@ func _asegurar_props() -> void:
 		(_props_por_banda[b] as Array).append(datos)
 
 
-## Anota un prop en su celda y cuenta su tipo.
-func _pintar_prop(c: Vector2i, tipo: String, h: int, ocupados: Dictionary, cuenta: Dictionary) -> void:
+## ¿Queda hueco global para un prop de este tipo? (tope por tipo)
+func _hay_hueco_prop(tipo: String, cuenta: Dictionary) -> bool:
+	return int(cuenta.get(tipo, 0)) < int(PROP_CAP.get(tipo, 0))
+
+
+## Sector de streaming (CHUNK x CHUNK celdas) que contiene una celda.
+func _sector_de(c: Vector2i) -> Vector2i:
+	return Vector2i(
+		floori(float(c.x) / float(CHUNK)), floori(float(c.y) / float(CHUNK))
+	)
+
+
+## ¿Se está dibujando el sector de esta celda? Los props desaparecen con el
+## mismo culling por sectores que el suelo cacheado. Si todavía no hay sectores
+## calculados (primer frame), no se recorta: la vista ya limita el dibujo.
+func _sector_visible(c: Vector2i) -> bool:
+	if _chunks_visibles.is_empty():
+		return true
+	return _chunks_visibles.has(_sector_de(c))
+
+
+## Anota un prop en su celda, cuenta su tipo y su sector.
+func _pintar_prop(
+		c: Vector2i, tipo: String, h: int, ocupados: Dictionary,
+		cuenta: Dictionary, por_sector: Dictionary
+) -> void:
 	ocupados[c] = {
 		"tipo": "prop", "prop": tipo, "celda": c, "semilla": h,
 		"_d": float(c.x + c.y) + 1.0,
 	}
 	cuenta[tipo] = int(cuenta.get(tipo, 0)) + 1
+	var s := _sector_de(c)
+	por_sector[s] = int(por_sector.get(s, 0)) + 1
 
 
 ## Comparador de celdas por hash (orden estable del reparto de props).
@@ -2199,6 +2277,102 @@ func _dibujar_prop(
 			draw_rect(caja, Color(0.17, 0.15, 0.13))
 			draw_rect(caja.grow(-maxf(1.0, lx * 0.025)), Color(1.0, 0.9, 0.55, 0.95))
 			draw_line(caja.position, Vector2(caja.end.x, caja.position.y), poste, maxf(1.0, lx * 0.03))
+		"antorcha":
+			_dibujar_sombra(base, lx, 0.12)
+			var hierro := Color(0.28, 0.25, 0.23)
+			var alto_antorcha := lx * 1.15
+			draw_line(
+				base, base - Vector2(0, alto_antorcha), Color(0.24, 0.2, 0.17),
+				maxf(2.0, lx * 0.05)
+			)
+			var cima := base - Vector2(0, alto_antorcha)
+			# Abrazadera y cuenco de hierro donde prende la llama.
+			draw_line(
+				cima + Vector2(-lx * 0.06, lx * 0.1), cima + Vector2(lx * 0.06, lx * 0.1),
+				hierro, maxf(1.0, lx * 0.03)
+			)
+			draw_colored_polygon(PackedVector2Array([
+				cima + Vector2(-lx * 0.1, lx * 0.02),
+				cima + Vector2(lx * 0.1, lx * 0.02),
+				cima + Vector2(lx * 0.05, lx * 0.12),
+				cima + Vector2(-lx * 0.05, lx * 0.12),
+			]), hierro)
+			_dibujar_llama(cima + Vector2(0, lx * 0.02), lx * 0.3, semilla)
+		"estandarte":
+			_dibujar_sombra(base, lx, 0.14)
+			var asta := Color(0.34, 0.24, 0.15)
+			var alto_asta := lx * 1.5
+			draw_line(base, base - Vector2(0, alto_asta), asta, maxf(2.0, lx * 0.045))
+			draw_circle(
+				base - Vector2(0, alto_asta), maxf(1.5, lx * 0.06), Color(0.82, 0.66, 0.32)
+			)
+			var tela := (
+				Color(0.3, 0.44, 0.72) if semilla % 2 == 0 else Color(0.72, 0.3, 0.28)
+			)
+			var vaiven := sin(_tiempo * 2.1 + float(semilla % 43)) * lx * 0.035
+			var y_tela := base - Vector2(0, alto_asta - lx * 0.08)
+			var tela_poli := PackedVector2Array([
+				y_tela + Vector2(lx * 0.02, 0),
+				y_tela + Vector2(lx * 0.42, lx * 0.08),
+				y_tela + Vector2(lx * 0.4 + vaiven, lx * 0.62),
+				y_tela + Vector2(lx * 0.16 + vaiven * 0.7, lx * 0.5),
+				y_tela + Vector2(lx * 0.02, lx * 0.64),
+			])
+			draw_colored_polygon(tela_poli, tela)
+			draw_polyline(_cerrar(tela_poli), tela.darkened(0.35), maxf(1.0, lx * 0.02))
+			# Emblema: rombo dorado con centro oscuro.
+			var emblema := y_tela + Vector2(lx * 0.2, lx * 0.3)
+			draw_colored_polygon(PackedVector2Array([
+				emblema + Vector2(0, -lx * 0.08), emblema + Vector2(lx * 0.07, 0),
+				emblema + Vector2(0, lx * 0.08), emblema + Vector2(-lx * 0.07, 0),
+			]), Color(0.88, 0.78, 0.42))
+			draw_circle(emblema, maxf(1.0, lx * 0.03), tela.darkened(0.3))
+		"puesto":
+			_dibujar_sombra(base, lx, 0.3)
+			var ancho_p := lx * 0.62
+			var madera_p := Color(0.5, 0.34, 0.19)
+			var madera_osc := madera_p.darkened(0.25)
+			var alto_postes := lx * 1.0
+			# Postes traseros y mostrador.
+			draw_line(
+				base + Vector2(-ancho_p * 0.5, 0), base + Vector2(-ancho_p * 0.5, -alto_postes),
+				madera_osc, maxf(1.5, lx * 0.035)
+			)
+			draw_line(
+				base + Vector2(ancho_p * 0.5, 0), base + Vector2(ancho_p * 0.5, -alto_postes),
+				madera_osc, maxf(1.5, lx * 0.035)
+			)
+			var mostrador := Rect2(
+				base + Vector2(-ancho_p * 0.55, -lx * 0.42), Vector2(ancho_p * 1.1, lx * 0.12)
+			)
+			draw_rect(mostrador, madera_p)
+			draw_rect(
+				Rect2(mostrador.position, Vector2(mostrador.size.x, maxf(1.0, lx * 0.035))),
+				madera_p.lightened(0.18)
+			)
+			# Mercancía sobre el mostrador (paleta de flores del proyecto).
+			for k in 3:
+				draw_circle(
+					base + Vector2((float(k) - 1.0) * ancho_p * 0.3, -lx * 0.47),
+					maxf(1.0, lx * 0.07), _color_flor(semilla + k * 7)
+				)
+			# Toldo a rayas rojas y crema.
+			var t_izq := base + Vector2(-ancho_p * 0.72, -alto_postes)
+			var t_der := base + Vector2(ancho_p * 0.72, -alto_postes)
+			var t_izq_ab := base + Vector2(-ancho_p * 0.6, -alto_postes + lx * 0.22)
+			var t_der_ab := base + Vector2(ancho_p * 0.6, -alto_postes + lx * 0.22)
+			var franjas := 4
+			for j in franjas:
+				var fa := float(j) / float(franjas)
+				var fb := float(j + 1) / float(franjas)
+				var color_franja := (
+					Color(0.78, 0.28, 0.24) if j % 2 == 0 else Color(0.92, 0.86, 0.72)
+				)
+				draw_colored_polygon(PackedVector2Array([
+					t_izq.lerp(t_der, fa), t_izq.lerp(t_der, fb),
+					t_izq_ab.lerp(t_der_ab, fb), t_izq_ab.lerp(t_der_ab, fa),
+				]), color_franja)
+			draw_line(t_izq, t_der, Color(0.35, 0.2, 0.15), maxf(1.0, lx * 0.025))
 		"banco":
 			_dibujar_sombra(base, lx, 0.2)
 			var ancho := lx * 0.44
@@ -2346,6 +2520,34 @@ func _elipse(centro: Vector2, radio: float, achatado: float, color: Color) -> vo
 	draw_set_transform(centro, 0.0, Vector2(1.0, achatado))
 	draw_circle(Vector2.ZERO, radio, color)
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+## Llama de antorcha: parpadea y se inclina con _tiempo, con halo cálido. La
+## fase depende de la semilla de la celda: cada antorcha baila distinto pero de
+## forma determinista (no depende de en qué orden se dibuje).
+func _dibujar_llama(base: Vector2, tam: float, semilla: int) -> void:
+	var fase := _tiempo * 8.5 + float(semilla % 97)
+	var vaiven := sin(fase) * tam * 0.18
+	var alto := tam * (1.25 + sin(fase * 1.7) * 0.15)
+	# Halo en dos círculos translúcidos: la luz no oculta lo que hay detrás.
+	draw_circle(base + Vector2(0, -tam * 0.4), tam * 0.95, Color(1.0, 0.72, 0.3, 0.1))
+	draw_circle(base + Vector2(0, -tam * 0.45), tam * 0.55, Color(1.0, 0.8, 0.35, 0.16))
+	# Llama exterior naranja con la punta mecida.
+	draw_colored_polygon(PackedVector2Array([
+		base + Vector2(-tam * 0.42, 0),
+		base + Vector2(-tam * 0.3 + vaiven, -alto * 0.5),
+		base + Vector2(vaiven, -alto),
+		base + Vector2(tam * 0.34 + vaiven, -alto * 0.46),
+		base + Vector2(tam * 0.42, 0),
+		base + Vector2(0, tam * 0.16),
+	]), Color(1.0, 0.55, 0.16, 0.95))
+	# Corazón amarillo.
+	draw_colored_polygon(PackedVector2Array([
+		base + Vector2(-tam * 0.22, 0),
+		base + Vector2(vaiven * 0.6, -alto * 0.5),
+		base + Vector2(tam * 0.22, 0),
+		base + Vector2(0, tam * 0.1),
+	]), Color(1.0, 0.86, 0.38, 0.95))
 
 
 # =====================================================================

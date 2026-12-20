@@ -36,12 +36,12 @@ func _ready() -> void:
 	# --- Fase 1: mundo, movimiento, daño con maestría, laboratorio y turno enemigo ---
 	escena.paginas[0]["habilidades"] = ["chispa", "golpe_neutro", "curacion", "salto", "impulso"]
 	escena.paginas[0]["aptitudes"]["fuego"] = 1
-	escena.mundo_pos = Vector2i(19, 14)
+	escena.mundo_pos = Vector2i(17, 14)
 	escena._iniciar_combate_con(0)
 	await get_tree().process_frame
 	assert(escena.tablero != null, "El tablero debe existir tras comenzar el combate")
 
-	escena._mover_jugador(Vector2i(20, 14))
+	escena._mover_jugador(Vector2i(16, 14))
 	assert(escena.jugador["pm"] == 2, "Mover una casilla debe gastar 1 PM")
 
 	escena._seleccionar_hechizo("chispa")
@@ -52,7 +52,7 @@ func _ready() -> void:
 
 	escena._on_laboratorio_toggled(true)
 	escena._seleccionar_hechizo("salto")
-	escena._on_celda_clicada(Vector2i(20, 15))
+	escena._on_celda_clicada(Vector2i(15, 16))
 	await get_tree().process_frame
 	escena._terminar_turno()
 	assert(escena.jugador["pa"] == 6, "El laboratorio restaura PA")
@@ -68,10 +68,10 @@ func _ready() -> void:
 
 	# --- Fase 2: sinergia Fuego + Aire = +20% de daño ---
 	escena.paginas[0]["habilidades"] = ["chispa", "rafaga", "golpe_neutro"]
-	escena.mundo_pos = Vector2i(19, 14)
+	escena.mundo_pos = Vector2i(17, 14)
 	escena._iniciar_combate_con(0)
 	await get_tree().process_frame
-	escena._mover_jugador(Vector2i(20, 14))
+	escena._mover_jugador(Vector2i(16, 14))
 	escena._seleccionar_hechizo("chispa")
 	escena._on_celda_clicada(Vector2i(18, 14))
 	await get_tree().process_frame
