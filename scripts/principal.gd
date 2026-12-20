@@ -1501,6 +1501,7 @@ func _construir_combate() -> void:
 
 	tablero = Tablero.new()
 	tablero.ruta_jugador = Personajes.ruta_idle(str(_pagina()["apariencia"]))
+	tablero.seguir_jugador = true
 	tablero.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	tablero.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	tablero.celda_clicada.connect(_on_celda_clicada)

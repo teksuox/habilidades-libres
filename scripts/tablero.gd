@@ -91,6 +91,16 @@ var seguir_jugador := false:
 			queue_redraw()
 var _tiempo := 0.0
 var _acumulado_redibujo := 0.0
+
+# --- Caché del suelo estático -------------------------------------------
+# El terreno se dibuja una vez en un SubViewport y luego se pinta como una
+# única textura cada frame. Se regenera solo si cambia el zoom.
+var zoom_forzado := 0.0
+var mostrar_rejilla := true
+var mostrar_minimapa := true
+var _cache: SubViewport
+var _cache_lx := 0.0
+var _cache_listo := false
 # Ruta del spritesheet idle del personaje elegido (la fija principal.gd).
 var ruta_jugador := RUTA_JUGADOR
 
@@ -171,6 +181,8 @@ func _process(delta: float) -> void:
 ## (entre 56 y 72 px) para que el zoom no dependa del tamaño del mundo; sin
 ## cámara se encoge lo necesario para que todo el mapa quepa en el Control.
 func _lado() -> float:
+	if zoom_forzado > 0.0:
+		return zoom_forzado
 	if seguir_jugador:
 		return clampf(size.x / CELDAS_VISIBLES, CELDA_ANCHA_MIN, CELDA_ANCHA_MAX)
 	var total := float(Mapas.ANCHO + Mapas.ALTO)
@@ -346,10 +358,16 @@ func _draw() -> void:
 	var d0 := vista.position.x + vista.position.y
 	var d1 := (vista.end.x - 1) + (vista.end.y - 1)
 
+	_preparar_cache(lx)
+	if _cache_listo and _cache:
+		# Suelo estático cacheado: un solo comando para todo el mapa.
+		draw_texture_rect(_cache.get_texture(), Rect2(origen, Vector2(_cache.size)), false)
+		_dibujar_resaltados_visibles(lx, ly, origen)
+
 	# Recorrido por diagonales: todo lo que tiene x + y = d se dibuja antes que
 	# lo que tiene x + y = d + 1, así lo cercano tapa a lo lejano.
 	for d in range(entidades.size()):
-		if d >= d0 and d <= d1:
+		if not _cache_listo and d >= d0 and d <= d1:
 			var x0 := maxi(vista.position.x, d - (vista.end.y - 1))
 			var x1 := mini(vista.end.x - 1, d - vista.position.y)
 			for x in range(x0, x1 + 1):
@@ -369,7 +387,7 @@ func _draw() -> void:
 			_dibujar_entidad(e, fuente, lx, ly, origen)
 
 	# --- Minimapa (solo en la vista de exploración, siempre ortogonal) ---
-	if seguir_jugador:
+	if seguir_jugador and mostrar_minimapa:
 		_dibujar_minimapa(lx, origen)
 
 
@@ -389,6 +407,8 @@ func _cubos_entidades(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> A
 			continue
 		if str(Mapas.tipo_en(c)["nombre"]) == "Agua":
 			continue  # el agua ya se dibuja como suelo
+		if not _rombo_visible(c, lx, ly, origen):
+			continue
 		_agregar_entidad(cubos, float(c.x + c.y), {"tipo": "obstaculo", "celda": c})
 
 	# Jugador (posición continua si hay visuales).
@@ -1012,6 +1032,64 @@ func _dibujar_npc(npc: Dictionary, fuente: Font, lx: float, ly: float, origen: V
 		int(lx * 0.3),
 		Color(0.1, 0.08, 0.04)
 	)
+
+
+# =====================================================================
+# Caché del suelo
+# =====================================================================
+
+## Prepara (o rehace) el cache del suelo para el zoom actual. La instancia hija
+## que dibuja el cache tiene zoom_forzado, así que nunca genera otro cache.
+func _preparar_cache(lx: float) -> void:
+	if zoom_forzado > 0.0:
+		return
+	if _cache != null and absf(_cache_lx - lx) < 0.01:
+		return
+	_cache_listo = false
+	if _cache:
+		_cache.queue_free()
+		_cache = null
+	var ancho := int(ceil((Mapas.ANCHO + Mapas.ALTO) * lx * 0.5))
+	var alto := int(ceil((Mapas.ANCHO + Mapas.ALTO) * lx * 0.25))
+	if ancho <= 0 or alto <= 0:
+		return
+	_cache = SubViewport.new()
+	_cache.name = "CacheSuelo"
+	_cache.size = Vector2i(ancho, alto)
+	_cache.transparent_bg = true
+	_cache.disable_3d = true
+	_cache.render_target_update_mode = SubViewport.UPDATE_ONCE
+	add_child(_cache)
+	var hijo = load("res://scripts/tablero.gd").new()
+	hijo.zoom_forzado = lx
+	hijo.seguir_jugador = false
+	hijo.ambiente = false
+	hijo.mostrar_rejilla = false
+	hijo.mostrar_minimapa = false
+	_cache.add_child(hijo)
+	hijo.size = Vector2(ancho, alto)
+	_cache_lx = lx
+	var cache_ref := _cache
+	# El SubViewport se renderiza en este frame; damos margen antes de usarlo.
+	get_tree().create_timer(0.1).timeout.connect(func() -> void:
+		if _cache == cache_ref:
+			_cache_listo = true
+			queue_redraw()
+	)
+
+
+## Resaltados de rango/AoE encima del suelo cacheado.
+func _dibujar_resaltados_visibles(lx: float, ly: float, origen: Vector2) -> void:
+	var marcadas := {}
+	for c in alcanzables:
+		marcadas[c] = true
+	for c in rango_resaltado:
+		marcadas[c] = true
+	for c in aoe_preview:
+		marcadas[c] = true
+	for c in marcadas:
+		if _rombo_visible(c, lx, ly, origen):
+			_dibujar_resaltados(c, lx, ly, origen)
 
 
 # =====================================================================
