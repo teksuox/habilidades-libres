@@ -40,10 +40,14 @@ const COLOR_TEXTO := Color(1, 1, 1)
 const COLOR_REJILLA := Color(0.067, 0.078, 0.102, 0.55)
 
 # --- Cámara de seguimiento ---
-# Con la cámara activa se ven ~18 celdas de ancho (la rueda del ratón ajusta
-# entre 14 y 24). El tamaño de celda no depende del tamaño del mundo: el mapa
-# puede crecer sin cambiar el zoom.
-var celdas_visibles := 18.0
+# Con la cámara activa se ven ~15 celdas de ancho (la rueda del ratón ajusta
+# entre 14 y 24). 15 celdas a 1280 px dan lx ≈ 85 px, casi la celda 1:1 de
+# WAKFU (86 px, ver notas/proporciones-astrub.md): reproduce su escala de
+# escritorio en vez de alejarse. El tamaño de celda no depende del tamaño del
+# mundo: el mapa puede crecer sin cambiar el zoom. El streaming no sufre: con
+# menos celdas visibles la caja proyectada es menor, así que se tocan menos
+# sectores que antes con la misma rejilla de CHUNK y el mismo presupuesto.
+var celdas_visibles := 15.0
 const CELDAS_VISIBLES_MIN := 14.0
 const CELDAS_VISIBLES_MAX := 24.0
 # Ancho del rombo de celda con la cámara activa (el alto siempre es la mitad).
@@ -70,8 +74,8 @@ const ZOOM_ESPERA := 0.15
 
 # --- Streaming del suelo por sectores (chunks) ---
 # Lado del sector en celdas. El mapa (81x61) queda en 6x4 sectores con 16 y la
-# caja visible (con 18 celdas de ancho son ~3x ese número por eje, ~54) toca
-# 3-5 sectores por eje. 16 se elige frente a 24: cada sector es de 256 celdas,
+# caja visible (con 15 celdas de ancho abarca ~34 celdas por eje, ~2 sectores)
+# toca 3-4 sectores por eje. 16 se elige frente a 24: cada sector es de 256 celdas,
 # así el primer sector visible aparece antes, el presupuesto de 4 ms alcanza
 # para 1-2 por frame (con 24 serían 576 celdas y casi siempre solo uno) y al
 # ajustar el zoom se invalidan texturas más pequeñas. Con 24 habría menos draw
@@ -207,6 +211,12 @@ var _sopa_indices := PackedInt32Array()
 # indexadas por banda diagonal.
 var _obst_cache_origen: Dictionary = {}
 var _obst_por_banda: Dictionary = {}
+# Props decorativos (faroles, bancos, barriles, cajones, vallas, macetas y
+# estatuas) repartidos junto a edificios y plazas: se calculan una vez porque
+# el mapa es estático y se indexan por banda como los obstáculos. Nunca
+# bloquean el paso: son puro adorno con su propia profundidad.
+var _props_listos := false
+var _props_por_banda: Dictionary = {}
 # Cubos por diagonal reutilizados entre redibujados (se vacían, no se recrean).
 var _cubos: Array = []
 
@@ -714,32 +724,24 @@ func _cubos_entidades(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> A
 		# Instancia del caché visual: solo rasteriza el suelo de su sector.
 		_objetos_visibles = 0
 		return cubos
-	var margen := vista.grow(1)
 	var objetos := 0
 	# Huellas de edificios: estáticas, se calculan una vez (el caché no las usa).
 	if zoom_forzado <= 0.0:
 		_asegurar_edificios()
 
-	# Obstáculos: un margen de una celda deja entrar los sprites altos que
-	# sobresalen de su rombo. Van indexados por banda diagonal, así solo se
-	# recorren las diagonales que tocan la vista.
+	# Obstáculos y props indexados por banda diagonal: solo se recorren las
+	# diagonales que tocan la vista. El margen de dos celdas deja entrar las
+	# copas de árbol y estatuas altas que sobresalen de su rombo.
 	_asegurar_obstaculos()
-	var b0 := maxi(0, vista.position.x + vista.position.y - 1)
-	var b1 := mini(cubos.size() - 2, (vista.end.x - 1) + (vista.end.y - 1) + 1)
-	for b in range(b0, b1 + 1):
-		var lista_obs = _obst_por_banda.get(b)
-		if lista_obs == null:
-			continue
-		for datos in lista_obs:
-			var c: Vector2i = datos["celda"]
-			if not margen.has_point(c):
-				continue
-			# Visibilidad antes que el tipo de terreno: descarta casi todo el
-			# mapa con la cámara activa.
-			if not _rombo_visible(c, lx, ly, origen):
-				continue
-			_agregar_datos(cubos, datos)
-			objetos += 1
+	var b0 := maxi(0, vista.position.x + vista.position.y - 3)
+	var b1 := mini(cubos.size() - 2, (vista.end.x - 1) + (vista.end.y - 1) + 3)
+	var margen_alto := vista.grow(2)
+	# Visibilidad antes que el tipo de terreno: descarta casi todo el mapa con
+	# la cámara activa.
+	objetos += _agregar_bandas_visibles(cubos, _obst_por_banda, b0, b1, margen_alto, lx, ly, origen)
+	# Props decorativos junto a edificios y plazas, con su profundidad propia.
+	_asegurar_props()
+	objetos += _agregar_bandas_visibles(cubos, _props_por_banda, b0, b1, margen_alto, lx, ly, origen)
 
 	# Jugador (posición continua si hay visuales). Margen amplio: el sprite es
 	# más alto que una celda y no debe aparecer cortado en el borde de la vista.
@@ -818,6 +820,28 @@ func _agregar_entidad(cubos: Array, profundidad: float, datos: Dictionary) -> vo
 	_agregar_datos(cubos, datos)
 
 
+## Recorre las bandas diagonales [b0, b1] de un índice celda -> entidades y
+## agrega las que caen dentro de la vista y del margen. Devuelve cuántas.
+func _agregar_bandas_visibles(
+		cubos: Array, indice: Dictionary, b0: int, b1: int,
+		margen: Rect2i, lx: float, ly: float, origen: Vector2
+) -> int:
+	var puestas := 0
+	for b in range(b0, b1 + 1):
+		var lista = indice.get(b)
+		if lista == null:
+			continue
+		for datos in lista:
+			var c: Vector2i = datos["celda"]
+			if not margen.has_point(c):
+				continue
+			if not _rombo_visible(c, lx, ly, origen):
+				continue
+			_agregar_datos(cubos, datos)
+			puestas += 1
+	return puestas
+
+
 ## Índice por banda diagonal de los obstáculos que se dibujan como entidad
 ## (sin agua ni casas agrupadas). Se rehace solo si cambia `obstaculos`: el
 ## mapa es estático durante la partida.
@@ -855,6 +879,8 @@ func _dibujar_entidad(e: Dictionary, fuente: Font, lx: float, ly: float, origen:
 			_dibujar_npc(e["npc"], fuente, lx, ly, origen)
 		"edificio":
 			_dibujar_edificio_banda(e, lx, origen)
+		"prop":
+			_dibujar_prop(str(e["prop"]), e["celda"], int(e["semilla"]), lx, ly, origen)
 
 
 ## Comparador de profundidad dentro de un cubo (se reutiliza cada frame).
@@ -1292,9 +1318,9 @@ func _dibujar_obstaculo(c: Vector2i, lx: float, ly: float, origen: Vector2) -> v
 			_dibujar_casa(centro, lx, ly)
 		"Roca":
 			if h % 2 == 0 and _tex_roca_grande:
-				draw_texture_rect(_tex_roca_grande, _rect_en_pie(centro, lx, 0.8), false)
+				draw_texture_rect(_tex_roca_grande, _rect_en_pie(centro, lx, 0.95), false)
 			elif _tex_roca:
-				draw_texture_rect(_tex_roca, _rect_en_pie(centro, lx, 0.72), false)
+				draw_texture_rect(_tex_roca, _rect_en_pie(centro, lx, 0.8), false)
 			else:
 				_dibujar_penasco(centro, lx, ly, h, false)
 		"Seto":
@@ -1302,27 +1328,18 @@ func _dibujar_obstaculo(c: Vector2i, lx: float, ly: float, origen: Vector2) -> v
 		"Acantilado":
 			_dibujar_penasco(centro, lx, ly, h, true)
 		_:
-			# Árboles (y cualquier otro obstáculo bloqueante).
-			if _atlas_rogue:
-				var region: Rect2
-				match h % 3:
-					0:
-						region = _celda_atlas(13, 9)  # árbol redondo
-					1:
-						region = _celda_atlas(16, 9)  # conífera
-					_:
-						region = _celda_atlas(15, 9)  # árbol redondo alternativo
-				draw_texture_rect_region(_atlas_rogue, _rect_en_pie(centro, lx, 1.05), region)
-			elif _tex_roca:
-				draw_texture_rect(_tex_roca, _rect_en_pie(centro, lx, 0.72), false)
-			else:
-				_dibujar_arbol_vectorial(centro, lx, h)
+			# Árboles (y cualquier otro obstáculo bloqueante). Un tile de 16 px
+			# estirado a 2.5-3.5 lx se vería como un borrón de 14 aumentos, así
+			# que la copa es vectorial con la silueta de su zona.
+			_dibujar_arbol(centro, lx, ly, h, _tipo_suelo(c))
 
 
 ## Peñasco vectorial (rocas y acantilados) con una cara iluminada.
 func _dibujar_penasco(centro: Vector2, lx: float, ly: float, semilla: int, grande: bool) -> void:
-	var alto := lx * (0.62 if grande else 0.38)
-	var ancho := lx * (0.72 if grande else 0.5)
+	# Acantilado ~1 lx de alto y roca suelta ~0.55 (objetivo: peñasco 1.1-1.6
+	# por niveles; aquí un nivel de elevación).
+	var alto := lx * (1.0 if grande else 0.55)
+	var ancho := lx * (0.9 if grande else 0.65)
 	var base := centro + Vector2(0, ly * 0.2)
 	var poli := PackedVector2Array([
 		base + Vector2(-ancho * 0.5, 0),
@@ -1342,14 +1359,106 @@ func _dibujar_penasco(centro: Vector2, lx: float, ly: float, semilla: int, grand
 		draw_line(base + Vector2(-ancho * 0.1, -alto * 0.8), base + Vector2(ancho * 0.05, -alto * 0.2), Color(0.24, 0.23, 0.26, 0.8), 1.0)
 
 
-## Árbol vectorial: tronco y copa de bolas.
-func _dibujar_arbol_vectorial(centro: Vector2, lx: float, semilla: int) -> void:
-	var base := centro + Vector2(0, lx * 0.12)
-	draw_line(base, base - Vector2(0, lx * 0.3), Color(0.35, 0.24, 0.16), maxf(2.0, lx * 0.08))
+## Árbol de 2.55-3.1 lx de alto con la silueta de su zona (frondoso, conífera,
+## palmera o retorcido) y tronco de 0.15-0.25 lx, como la referencia medida.
+func _dibujar_arbol(centro: Vector2, lx: float, ly: float, semilla: int, suelo: String) -> void:
+	_dibujar_sombra(centro + Vector2(0, ly * 0.22), lx, 0.3)
+	var base := centro + Vector2(0, ly * 0.3)
+	var alto := lx * (2.55 + float(semilla % 6) * 0.11)
+	match suelo:
+		"nieve":
+			_arbol_conifera(base, lx, alto, semilla)
+		"arena":
+			_arbol_palmera(base, lx, alto, semilla)
+		"pantano":
+			_arbol_retorcido(base, lx, alto, semilla)
+		_:
+			_arbol_frondoso(base, lx, alto, semilla)
+
+
+## Árbol de copa redonda: tronco grueso y varias bolas de verde.
+func _arbol_frondoso(base: Vector2, lx: float, alto: float, semilla: int) -> void:
+	var tronco := alto * 0.4
+	var ancho := lx * 0.2
+	draw_line(base, base - Vector2(0, tronco), Color(0.33, 0.22, 0.14), ancho)
+	draw_line(
+		base - Vector2(ancho * 0.2, 0), base - Vector2(ancho * 0.2, tronco),
+		Color(0.45, 0.31, 0.19), ancho * 0.35
+	)
+	var copa := base + Vector2((float(semilla % 5) - 2.0) * lx * 0.05, -(alto - lx * 0.8))
+	var r := lx * (0.72 + float(semilla % 4) * 0.03)
+	var oscuro := Color(0.14, 0.31, 0.15)
+	var medio := Color(0.21, 0.44, 0.21)
+	var claro := Color(0.33, 0.57, 0.28)
+	draw_circle(copa + Vector2(-r * 0.55, r * 0.2), r * 0.62, oscuro)
+	draw_circle(copa + Vector2(r * 0.55, r * 0.18), r * 0.6, oscuro)
+	draw_circle(copa + Vector2(0, r * 0.42), r * 0.66, medio)
+	draw_circle(copa + Vector2(-r * 0.2, -r * 0.2), r * 0.7, medio)
+	draw_circle(copa + Vector2(r * 0.25, -r * 0.28), r * 0.52, claro)
+	draw_circle(copa + Vector2(-r * 0.5, -r * 0.05), r * 0.48, medio)
+	draw_circle(copa + Vector2(r * 0.02, -r * 0.55), r * 0.4, claro)
+
+
+## Conífera de nieve: tronco corto y tres pisos triangulares con nieve.
+func _arbol_conifera(base: Vector2, lx: float, alto: float, semilla: int) -> void:
+	draw_line(base, base - Vector2(0, alto * 0.22), Color(0.31, 0.22, 0.15), maxf(2.0, lx * 0.16))
+	var verde := Color(0.15, 0.32, 0.22)
+	var verde_claro := Color(0.22, 0.43, 0.28)
+	var nieve := Color(0.88, 0.93, 1.0, 0.9)
 	for i in 3:
-		var dx := (float(i) - 1.0) * lx * 0.16
-		var dy := lx * 0.42 + float((semilla >> i) % 5)
-		draw_circle(base - Vector2(dx, dy), lx * 0.22, Color(0.2, 0.42, 0.2))
+		var y := base.y - alto * (0.15 + float(i) * 0.22)
+		var semiancho := lx * (0.9 - float(i) * 0.22)
+		var apex := alto * (0.34 + float((semilla >> i) % 3) * 0.02)
+		draw_colored_polygon(PackedVector2Array([
+			Vector2(base.x, y - apex),
+			Vector2(base.x + semiancho, y),
+			Vector2(base.x - semiancho, y),
+		]), verde if i % 2 == 0 else verde_claro)
+		draw_line(
+			Vector2(base.x - semiancho * 0.7, y - apex * 0.12),
+			Vector2(base.x, y - apex * 0.9),
+			nieve, maxf(1.0, lx * 0.05)
+		)
+
+
+## Palmera de desierto: tronco alto y fino y un abanico de hojas.
+func _arbol_palmera(base: Vector2, lx: float, alto: float, semilla: int) -> void:
+	var copa := base - Vector2(lx * 0.08, alto * 0.8)
+	var medio := base.lerp(copa, 0.5) + Vector2(lx * 0.06, 0)
+	draw_line(base, medio, Color(0.4, 0.29, 0.17), maxf(2.0, lx * 0.14))
+	draw_line(medio, copa, Color(0.46, 0.34, 0.2), maxf(1.5, lx * 0.11))
+	for i in 6:
+		var angulo := -PI + (float(i) + 0.5) * PI / 6.0
+		var punta := copa + Vector2(cos(angulo), sin(angulo) * 0.8) * lx * 0.85
+		var control := copa + Vector2(cos(angulo), sin(angulo) * 0.8 - 0.35) * lx * 0.45
+		draw_polyline(
+			PackedVector2Array([copa, control, punta]),
+			Color(0.2, 0.45, 0.22), maxf(1.5, lx * 0.06)
+		)
+	for i in 3:
+		var d := Vector2(float(i - 1), 0.3) * lx * 0.06
+		draw_circle(copa + d, maxf(1.0, lx * 0.035), Color(0.45, 0.3, 0.15))
+
+
+## Árbol retorcido de pantano: tronco inclinado, ramas secas y copa caída.
+func _arbol_retorcido(base: Vector2, lx: float, alto: float, semilla: int) -> void:
+	var inclina := (float(semilla % 5) - 2.0) * lx * 0.06
+	var codo := base - Vector2(inclina, alto * 0.35)
+	var copa := codo - Vector2(inclina * 1.5, alto * 0.4)
+	draw_line(base, codo, Color(0.3, 0.23, 0.17), maxf(2.0, lx * 0.2))
+	draw_line(codo, copa, Color(0.36, 0.28, 0.2), maxf(1.5, lx * 0.14))
+	draw_line(codo, codo + Vector2(-lx * 0.35, -lx * 0.25), Color(0.26, 0.2, 0.15), maxf(1.0, lx * 0.05))
+	draw_line(codo, codo + Vector2(lx * 0.3, -lx * 0.15), Color(0.26, 0.2, 0.15), maxf(1.0, lx * 0.05))
+	var r := lx * 0.6
+	draw_circle(copa + Vector2(-r * 0.4, 0), r * 0.55, Color(0.18, 0.31, 0.19))
+	draw_circle(copa + Vector2(r * 0.35, -r * 0.15), r * 0.5, Color(0.22, 0.36, 0.2))
+	draw_circle(copa + Vector2(0, r * 0.25), r * 0.6, Color(0.15, 0.27, 0.17))
+	draw_circle(copa + Vector2(0, -r * 0.4), r * 0.4, Color(0.27, 0.42, 0.22))
+	# Musgo colgante.
+	draw_line(
+		copa + Vector2(-r * 0.5, 0), copa + Vector2(-r * 0.5, r * 0.7),
+		Color(0.3, 0.42, 0.25, 0.8), maxf(1.0, lx * 0.03)
+	)
 
 
 ## Seto/arbusto verde: varias bolas superpuestas que se balancean con el viento.
@@ -1359,17 +1468,22 @@ func _dibujar_seto(centro: Vector2, lx: float, ly: float, semilla: int) -> void:
 		vaiven = sin(_tiempo * 1.6 + float(semilla % 17)) * lx * 0.01
 	# Sombra/base oscura para asentar el seto en el rombo.
 	draw_set_transform(centro + Vector2(0, ly * 0.25), 0.0, Vector2(1.0, 0.45))
-	draw_circle(Vector2.ZERO, lx * 0.32, Color(0.12, 0.24, 0.13, 0.8))
+	draw_circle(Vector2.ZERO, lx * 0.42, Color(0.12, 0.24, 0.13, 0.8))
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-	for i in 5:
+	# Arbusto de ~0.85 lx: bolas de 0.18-0.3 lx de radio apiladas en altura.
+	var tono := float(semilla % 3) * 0.03
+	for i in 7:
 		var h := semilla + i * 53
 		var cx := (float(h % 64) / 100.0 - 0.32) * lx
-		var cy := -(float((h >> 6) % 28) / 100.0) * lx * 0.45
-		var radio := lx * (0.13 + float((h >> 4) % 10) / 100.0)
-		var col := Color(0.22, 0.45, 0.2) if i % 2 == 0 else Color(0.27, 0.52, 0.24)
+		var cy := -(float((h >> 6) % 42) / 100.0) * lx * 0.55
+		var radio := lx * (0.18 + float((h >> 4) % 12) / 100.0)
+		var col := (
+			Color(0.22 + tono, 0.45, 0.2) if i % 2 == 0
+			else Color(0.27 + tono, 0.52, 0.24)
+		)
 		draw_circle(centro + Vector2(cx + vaiven, cy), radio, col)
 	# Brillo superior para dar volumen.
-	draw_circle(centro + Vector2(vaiven - lx * 0.1, -lx * 0.3), lx * 0.13, Color(0.35, 0.6, 0.3, 0.8))
+	draw_circle(centro + Vector2(vaiven - lx * 0.12, -lx * 0.5), lx * 0.18, Color(0.35, 0.6, 0.3, 0.8))
 
 
 ## Casa vectorial de una sola celda (pared, tejado y puerta). Es el respaldo:
@@ -1379,19 +1493,20 @@ func _dibujar_seto(centro: Vector2, lx: float, ly: float, semilla: int) -> void:
 func _dibujar_casa(centro: Vector2, lx: float, ly: float) -> void:
 	var base := centro + Vector2(0, ly * 0.15)
 	draw_set_transform(base, 0.0, Vector2(1.0, 0.45))
-	draw_circle(Vector2.ZERO, lx * 0.34, Color(0, 0, 0, 0.25))
+	draw_circle(Vector2.ZERO, lx * 0.45, Color(0, 0, 0, 0.25))
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-	var pared := Rect2(base + Vector2(-lx * 0.3, -lx * 0.36), Vector2(lx * 0.6, lx * 0.36))
+	# Choza de respaldo a escala de casa (~2.3 lx con el tejado).
+	var pared := Rect2(base + Vector2(-lx * 0.42, -lx * 1.3), Vector2(lx * 0.84, lx * 1.3))
 	draw_rect(pared, Color(0.78, 0.62, 0.42))
 	draw_rect(pared, Color(0.35, 0.26, 0.18), false, 2.0)
 	var tejado := PackedVector2Array([
-		base + Vector2(-lx * 0.4, -lx * 0.34),
-		base + Vector2(0, -lx * 0.72),
-		base + Vector2(lx * 0.4, -lx * 0.34),
+		base + Vector2(-lx * 0.55, -lx * 1.25),
+		base + Vector2(0, -lx * 2.3),
+		base + Vector2(lx * 0.55, -lx * 1.25),
 	])
 	draw_colored_polygon(tejado, Color(0.62, 0.24, 0.2))
 	draw_polyline(_cerrar(tejado), Color(0.4, 0.15, 0.12), 1.5)
-	var puerta := Rect2(base + Vector2(-lx * 0.08, -lx * 0.2), Vector2(lx * 0.16, lx * 0.2))
+	var puerta := Rect2(base + Vector2(-lx * 0.16, -lx * 0.95), Vector2(lx * 0.32, lx * 0.95))
 	draw_rect(puerta, Color(0.3, 0.2, 0.14))
 
 
@@ -1412,6 +1527,11 @@ const PALETA_TEJADOS := [
 	Color(0.55, 0.36, 0.22),
 	Color(0.42, 0.32, 0.28),
 ]
+# Altura de una planta en lx (objetivo medido: alero cada 1.6-2.0 lx) y zócalo
+# de piedra con el que arranca el muro. Una planta de 1.8 + zócalo deja la
+# puerta de ~2 lx dentro del muro de la planta baja.
+const ALTURA_PLANTA := 1.8
+const ZOCALO_MURO := 0.3
 
 
 ## Agrupa las celdas "Casa" contiguas (flood-fill en 4 direcciones) y
@@ -1456,9 +1576,13 @@ func _asegurar_edificios() -> void:
 			var ancho_y := maximo.y - minimo.y + 1
 			var mayor := maxi(ancho_x, ancho_y)
 			var menor := mini(ancho_x, ancho_y)
-			# 2 plantas en casas pequeñas y 3 en las grandes: con el tejado, la
-			# altura total queda entre 2.5 y 5 lx.
-			var plantas := 2 if mayor <= 2 else 3
+			# Plantas según la huella (proporciones-astrub.md): 1 en chozas de
+			# hasta 3 celdas, 2 en casas de 3x3 y 3 en las grandes. Con el
+			# tejado, la altura total queda en ~3.6 (1 planta), ~5.4 (2) y
+			# ~7.2 lx (3), dentro de los objetivos 3.0-3.8 / 4.6-5.8 / 6.2-7.8.
+			var plantas := 1
+			if grupo.size() > 3:
+				plantas = 2 if mayor <= 3 else 3
 			var conjunto := {}
 			for c in grupo:
 				conjunto[c] = true
@@ -1492,8 +1616,10 @@ func _asegurar_edificios() -> void:
 				"semilla": semilla,
 				"plantas": plantas,
 				# Alturas en múltiplos de lx; se multiplican al dibujar.
-				"muro": 0.45 + plantas * 1.0,
-				"tejado": clampf(0.55 + 0.14 * float(menor), 0.7, 1.4),
+				# Muro = zócalo + plantas × 1.8 lx (una planta cabe la puerta de
+				# ~2 lx) y tejado de 1.4-1.8 lx, más pesado en huellas grandes.
+				"muro": ZOCALO_MURO + plantas * ALTURA_PLANTA,
+				"tejado": clampf(1.1 + 0.18 * float(menor), 1.4, 1.8),
 				"cumbrera_x": ancho_x >= ancho_y,
 				"color_muro": PALETA_MUROS[semilla % PALETA_MUROS.size()],
 				"color_tejado": PALETA_TEJADOS[(semilla >> 3) % PALETA_TEJADOS.size()],
@@ -1764,37 +1890,40 @@ func _dibujar_cara_edificio(
 	color.a = alfa
 	_sopa_poligono(pared, color)
 	# Zócalo de piedra en la base.
-	var alto_zocalo := lx * 0.16
+	var alto_zocalo := lx * 0.2
 	_sopa_quad(
 		a_pie, b_pie,
 		b_pie - Vector2(0, alto_zocalo), a_pie - Vector2(0, alto_zocalo),
 		Color(0.44, 0.42, 0.4, alfa)
 	)
-	# Alero: remate oscuro en el borde superior.
+	# Alero: remate oscuro que vuela sobre la pared en el borde superior.
 	var color_alero: Color = ed["color_tejado"]
 	color_alero = color_alero.darkened(0.35)
 	color_alero.a = alfa
-	var ancho_alero := maxf(1.5, lx * 0.035)
+	var ancho_alero := maxf(2.0, lx * 0.05)
 	for i in range(perfil.size() - 1):
 		_sopa_linea(
 			a_pie.lerp(b_pie, perfil[i].x) - Vector2(0, perfil[i].y),
 			a_pie.lerp(b_pie, perfil[i + 1].x) - Vector2(0, perfil[i + 1].y),
 			color_alero, ancho_alero
 		)
-	# Fachada: una ventana por planta y puerta en la celda elegida.
+	# Fachada: una ventana por planta (0.35 lx de ancho × 0.62 de alto) y una
+	# puerta de 0.47 lx de ancho que sube casi hasta el alero de la planta baja
+	# (1.9-2.1 lx de alto), dentro de los objetivos medidos.
 	var es_puerta: bool = c == ed["puerta"] and dir == Vector2i.DOWN
 	var plantas := int(ed["plantas"])
 	for planta in plantas:
-		var z0 := lx * (0.24 + float(planta) * 1.0)
+		var z0 := lx * (0.35 + float(planta) * ALTURA_PLANTA)
 		if planta == 0 and es_puerta:
-			# Puerta de una planta casi entera; sin ventana encima para no
+			# Puerta de casi toda la arista; sin ventana encima para no
 			# solaparse con el dintel.
+			var alto_puerta: float = minf(2.1, float(ed["muro"]) - 0.2) * lx
 			_detalle_fachada(
-				a_pie, b_pie, 0.36, 0.64, 0.0, lx * 0.76, Color(0.32, 0.22, 0.16, alfa), true
+				a_pie, b_pie, 0.08, 0.92, 0.0, alto_puerta, Color(0.32, 0.22, 0.16, alfa), true
 			)
 			continue
 		_detalle_fachada(
-			a_pie, b_pie, 0.3, 0.7, z0, z0 + lx * 0.46, Color(0.2, 0.24, 0.3, alfa), false
+			a_pie, b_pie, 0.185, 0.815, z0, z0 + lx * 0.62, Color(0.2, 0.24, 0.3, alfa), false
 		)
 
 
@@ -1837,12 +1966,26 @@ func _detalle_fachada(
 	_sopa_quad(p00, p10, p11, p01, color)
 	# Remate claro: alféizar en las ventanas, dintel en la puerta.
 	var marco := Color(0.95, 0.9, 0.8, color.a * 0.8)
+	var fino := maxf(1.0, p00.distance_to(p10) * 0.02)
 	if puerta:
-		_sopa_linea(p01, p11, marco, 1.5)
-		_sopa_linea(p00.lerp(p11, 0.5), p10.lerp(p11, 0.5), marco, 1.0)
+		# Dintel, jambas, dos travesaños, junta central y pomo: una puerta
+		# legible ahora que mide ~2 lx de alto.
+		_sopa_linea(p01, p11, marco, fino * 2.0)
+		_sopa_linea(p00, p01, marco.darkened(0.15), fino)
+		_sopa_linea(p10, p11, marco.darkened(0.15), fino)
+		_sopa_linea(p00.lerp(p01, 0.32), p10.lerp(p11, 0.32), marco.darkened(0.3), fino)
+		_sopa_linea(p00.lerp(p01, 0.7), p10.lerp(p11, 0.7), marco.darkened(0.3), fino)
+		var medio := p00.lerp(p10, 0.5)
+		_sopa_linea(medio, medio + (p01.lerp(p11, 0.5) - medio), marco.darkened(0.35), fino)
+		var pomo := medio.lerp(p01.lerp(p11, 0.5), 0.55)
+		_sopa_quad(
+			pomo, pomo + Vector2(fino * 1.4, 0),
+			pomo + Vector2(fino * 1.4, -fino * 1.4), pomo + Vector2(0, -fino * 1.4),
+			Color(0.92, 0.84, 0.5, color.a)
+		)
 	else:
-		_sopa_linea(p00, p10, marco, 1.0)
-		_sopa_linea(p00.lerp(p01, 0.5), p10.lerp(p11, 0.5), marco, 1.0)
+		_sopa_linea(p00, p10, marco, fino)
+		_sopa_linea(p00.lerp(p01, 0.5), p10.lerp(p11, 0.5), marco, fino)
 
 
 ## Chimenea de ladrillo sobre la celda elegida: prisma con dos caras y tapa.
@@ -1852,8 +1995,8 @@ func _dibujar_chimenea(
 	var centro := _centro_celda(c, lx, ly, origen)
 	var alto_roof := _altura_tejado(ed, float(c.x) + 0.5, float(c.y) + 0.5, lx)
 	var base := centro - Vector2(0, alto_roof)
-	var ancho := lx * 0.2
-	var alto := lx * 0.5
+	var ancho := lx * 0.26
+	var alto := lx * 0.85
 	var color := Color(0.55, 0.32, 0.26, alfa)
 	var color_oscuro := Color(0.4, 0.22, 0.18, alfa)
 	var color_tapa := Color(0.28, 0.24, 0.22, alfa)
@@ -1914,6 +2057,295 @@ func _caja_edificio(ed: Dictionary, lx: float, ly: float, origen: Vector2) -> Re
 		origen.y + (float(ed["max_sy"]) + 2.0) * hy
 	)
 	return Rect2(minimo, maximo - minimo)
+
+
+# =====================================================================
+# Props decorativos: faroles, bancos, barriles, cajones, vallas, macetas y
+# estatuas junto a edificios y plazas (nunca bloquean el paso)
+# =====================================================================
+
+# Tope por tipo: acota el coste de dibujo al explorar el mapa entero.
+const PROP_CAP := {
+	"farol": 16, "banco": 14, "barril": 18, "cajon": 16,
+	"maceta": 20, "valla": 12, "estatua": 4,
+}
+
+
+## Calcula una sola vez los props estáticos: junto a cada edificio (farol pegado
+## a la puerta y adorno variado en las calles adyacentes) y en las plazas de
+## pavimento (estatuas, bancos, macetas...). Se indexan por banda diagonal como
+## los obstáculos, así que cada uno tiene su propia profundidad.
+func _asegurar_props() -> void:
+	if _props_listos:
+		return
+	_props_listos = true
+	_asegurar_edificios()
+	var ocupados := {}
+	var cuenta := {}
+	# 1) Alrededor de cada edificio: vecinos libres y transitables del solar.
+	for i in _edificios.size():
+		var ed: Dictionary = _edificios[i]
+		var puerta: Vector2i = ed["puerta"]
+		var candidatos: Array = []
+		for c in ed["celdas"]:
+			for d in [Vector2i.RIGHT, Vector2i.DOWN, Vector2i.LEFT, Vector2i.UP]:
+				var n: Vector2i = c + d
+				if ocupados.has(n) or not _en_tablero(n):
+					continue
+				if Mapas.bloquea(n) or _edificio_de.has(n):
+					continue
+				candidatos.append(n)
+		candidatos.sort_custom(_orden_hash)
+		var maximo := 2 + int(_hash_celda(ed["min"]) % 2)
+		var puestos := 0
+		for n in candidatos:
+			if puestos >= maximo:
+				break
+			if ocupados.has(n):
+				continue  # un vecino compartido por dos celdas del solar aparece dos veces
+			var h := _hash_celda(n)
+			var tipo := ""
+			if absi(n.x - puerta.x) + absi(n.y - puerta.y) <= 1:
+				tipo = "farol" if h % 2 == 0 else "maceta"
+			else:
+				match h % 12:
+					0, 1, 2:
+						tipo = "barril"
+					3, 4:
+						tipo = "cajon"
+					5, 6:
+						tipo = "maceta"
+					7, 8:
+						tipo = "valla"
+					9:
+						tipo = "banco"
+					10:
+						tipo = "farol"
+					_:
+						tipo = ""
+			if tipo == "" or int(cuenta.get(tipo, 0)) >= int(PROP_CAP[tipo]):
+				continue
+			_pintar_prop(n, tipo, h, ocupados, cuenta)
+			puestos += 1
+	# 2) Plazas y calles de pavimento: reparto determinista con topes.
+	for y in Mapas.ALTO:
+		for x in Mapas.ANCHO:
+			var c := Vector2i(x, y)
+			if ocupados.has(c) or _edificio_de.has(c):
+				continue
+			if (c - Mapas.JUGADOR_INICIO).length_squared() < 9:
+				continue  # deja despejada la plaza donde aparece el jugador
+			if str(Mapas.tipo_en(c)["nombre"]) != "Pavimento":
+				continue
+			var h := _hash_celda(c)
+			var tipo := ""
+			if h % 173 == 7:
+				tipo = "estatua"
+			elif h % 47 == 3:
+				tipo = "banco"
+			elif h % 31 == 5:
+				tipo = "maceta"
+			elif h % 29 == 11:
+				tipo = "farol"
+			elif h % 53 == 9:
+				tipo = "valla"
+			elif h % 67 == 1:
+				tipo = "barril"
+			elif h % 71 == 13:
+				tipo = "cajon"
+			if tipo == "" or int(cuenta.get(tipo, 0)) >= int(PROP_CAP[tipo]):
+				continue
+			_pintar_prop(c, tipo, h, ocupados, cuenta)
+	# 3) Índice por banda diagonal (x + y), como los obstáculos.
+	for c in ocupados:
+		var datos: Dictionary = ocupados[c]
+		var b: int = c.x + c.y
+		if not _props_por_banda.has(b):
+			_props_por_banda[b] = []
+		(_props_por_banda[b] as Array).append(datos)
+
+
+## Anota un prop en su celda y cuenta su tipo.
+func _pintar_prop(c: Vector2i, tipo: String, h: int, ocupados: Dictionary, cuenta: Dictionary) -> void:
+	ocupados[c] = {
+		"tipo": "prop", "prop": tipo, "celda": c, "semilla": h,
+		"_d": float(c.x + c.y) + 1.0,
+	}
+	cuenta[tipo] = int(cuenta.get(tipo, 0)) + 1
+
+
+## Comparador de celdas por hash (orden estable del reparto de props).
+func _orden_hash(a: Vector2i, b: Vector2i) -> bool:
+	return _hash_celda(a) < _hash_celda(b)
+
+
+## Dibuja un prop vectorial sobre su celda, con sombra de contacto común.
+func _dibujar_prop(
+		tipo: String, c: Vector2i, semilla: int, lx: float, ly: float, origen: Vector2
+) -> void:
+	var centro := _centro_celda(c, lx, ly, origen)
+	var base := centro + Vector2(0, ly * 0.16)
+	match tipo:
+		"farol":
+			_dibujar_sombra(base, lx, 0.12)
+			var poste := Color(0.22, 0.2, 0.24)
+			var alto := lx * 1.0
+			draw_line(base, base - Vector2(0, alto), poste, maxf(1.5, lx * 0.045))
+			var brazo := base - Vector2(0, alto)
+			draw_line(brazo, brazo + Vector2(lx * 0.12, -lx * 0.05), poste, maxf(1.0, lx * 0.035))
+			var luz := brazo + Vector2(lx * 0.12, -lx * 0.14)
+			draw_circle(luz, lx * 0.2, Color(1.0, 0.86, 0.42, 0.13))
+			var caja := Rect2(luz - Vector2(lx * 0.07, lx * 0.11), Vector2(lx * 0.14, lx * 0.22))
+			draw_rect(caja, Color(0.17, 0.15, 0.13))
+			draw_rect(caja.grow(-maxf(1.0, lx * 0.025)), Color(1.0, 0.9, 0.55, 0.95))
+			draw_line(caja.position, Vector2(caja.end.x, caja.position.y), poste, maxf(1.0, lx * 0.03))
+		"banco":
+			_dibujar_sombra(base, lx, 0.2)
+			var ancho := lx * 0.44
+			var madera := Color(0.52, 0.35, 0.2)
+			var oscura := Color(0.34, 0.22, 0.12)
+			for dx in [-0.4, 0.4]:
+				draw_line(
+					base + Vector2(ancho * dx, 0), base + Vector2(ancho * dx, ly * 0.2),
+					oscura, maxf(1.5, lx * 0.05)
+				)
+			draw_line(
+				base + Vector2(-ancho * 0.5, -lx * 0.02), base + Vector2(ancho * 0.5, -lx * 0.02),
+				madera, maxf(2.0, lx * 0.07)
+			)
+			draw_line(
+				base + Vector2(-ancho * 0.5, -lx * 0.09), base + Vector2(ancho * 0.5, -lx * 0.09),
+				madera.lightened(0.12), maxf(1.5, lx * 0.04)
+			)
+			draw_line(
+				base + Vector2(-ancho * 0.45, -lx * 0.34), base + Vector2(ancho * 0.45, -lx * 0.34),
+				madera, maxf(1.5, lx * 0.05)
+			)
+			draw_line(
+				base + Vector2(-ancho * 0.45, -lx * 0.22), base + Vector2(ancho * 0.45, -lx * 0.22),
+				madera.lightened(0.1), maxf(1.5, lx * 0.04)
+			)
+			for dx in [-0.4, 0.4]:
+				draw_line(
+					base + Vector2(ancho * dx, -lx * 0.02), base + Vector2(ancho * dx, -lx * 0.34),
+					oscura, maxf(1.0, lx * 0.035)
+				)
+		"barril":
+			_dibujar_sombra(base, lx, 0.16)
+			var r := lx * 0.14
+			var alto := lx * 0.42
+			var cuerpo := Color(0.52, 0.34, 0.18)
+			draw_rect(Rect2(base + Vector2(-r, -alto), Vector2(r * 2, alto)), cuerpo)
+			_elipse(base - Vector2(0, alto), r, 0.45, cuerpo.lightened(0.18))
+			_elipse(base, r, 0.45, cuerpo.darkened(0.25))
+			for t in [0.2, 0.55, 0.9]:
+				draw_line(
+					base + Vector2(-r, -alto * t), base + Vector2(r, -alto * t),
+					Color(0.3, 0.3, 0.33), maxf(1.0, lx * 0.025)
+				)
+			draw_line(
+				base + Vector2(-r * 0.35, -alto), base + Vector2(-r * 0.35, 0),
+				Color(0.42, 0.26, 0.13, 0.6), maxf(1.0, lx * 0.02)
+			)
+		"cajon":
+			_dibujar_sombra(base, lx, 0.16)
+			var lado := lx * 0.32
+			var frente := Rect2(base + Vector2(-lado * 0.5, -lado * 0.72), Vector2(lado, lado * 0.72))
+			draw_rect(frente, Color(0.63, 0.46, 0.26))
+			draw_rect(frente, Color(0.38, 0.26, 0.14), false, maxf(1.0, lx * 0.02))
+			draw_colored_polygon(PackedVector2Array([
+				frente.position,
+				frente.position + Vector2(lado * 0.5, -lado * 0.22),
+				Vector2(frente.end.x, frente.position.y),
+				frente.position + Vector2(lado * 0.5, lado * 0.22),
+			]), Color(0.7, 0.53, 0.31))
+			draw_line(frente.position, frente.end, Color(0.45, 0.3, 0.16), maxf(1.0, lx * 0.02))
+			draw_line(
+				Vector2(frente.end.x, frente.position.y), Vector2(frente.position.x, frente.end.y),
+				Color(0.45, 0.3, 0.16), maxf(1.0, lx * 0.02)
+			)
+		"maceta":
+			_dibujar_sombra(base, lx, 0.1)
+			var ancho := lx * 0.2
+			var alto := lx * 0.24
+			var maceta := PackedVector2Array([
+				base + Vector2(-ancho * 0.5, 0),
+				base + Vector2(ancho * 0.5, 0),
+				base + Vector2(ancho * 0.36, -alto),
+				base + Vector2(-ancho * 0.36, -alto),
+			])
+			draw_colored_polygon(maceta, Color(0.66, 0.36, 0.2))
+			draw_polyline(_cerrar(maceta), Color(0.45, 0.24, 0.13), maxf(1.0, lx * 0.015))
+			draw_line(
+				base + Vector2(-ancho * 0.46, -alto * 0.82), base + Vector2(ancho * 0.46, -alto * 0.82),
+				Color(0.75, 0.45, 0.26), maxf(1.5, lx * 0.03)
+			)
+			var cima := base - Vector2(0, alto)
+			if _tex_flores:
+				var tam := lx * 0.34
+				draw_texture_rect(
+					_tex_flores, Rect2(cima - Vector2(tam * 0.5, tam * 0.86), Vector2(tam, tam)), false
+				)
+			else:
+				_dibujar_mata(cima, lx * 0.45, _tiempo * 2.0 + float(semilla % 17))
+				_dibujar_flor(
+					cima - Vector2(lx * 0.05, lx * 0.2), lx * 0.4,
+					float(semilla % 31), _color_flor(semilla)
+				)
+		"valla":
+			_dibujar_sombra(base, lx, 0.18)
+			var ancho := lx * 0.52
+			var alto := lx * 0.5
+			var madera := Color(0.55, 0.4, 0.24)
+			for i in 3:
+				var x := -ancho * 0.5 + ancho * float(i) * 0.5
+				draw_line(
+					base + Vector2(x, 0), base + Vector2(x, -alto),
+					madera.darkened(0.18), maxf(1.5, lx * 0.05)
+				)
+			for t in [0.32, 0.72]:
+				draw_line(
+					base + Vector2(-ancho * 0.5, -alto * t), base + Vector2(ancho * 0.5, -alto * t),
+					madera, maxf(1.0, lx * 0.035)
+				)
+		"estatua":
+			_dibujar_sombra(base, lx, 0.24)
+			var ancho := lx * 0.34
+			var alto_ped := lx * 0.55
+			var piedra := Color(0.56, 0.55, 0.52)
+			var piedra_clara := Color(0.7, 0.69, 0.65)
+			draw_rect(Rect2(base + Vector2(-ancho * 0.5, -alto_ped), Vector2(ancho, alto_ped)), piedra)
+			draw_colored_polygon(PackedVector2Array([
+				base + Vector2(-ancho * 0.5, -alto_ped),
+				base + Vector2(0, -alto_ped - ancho * 0.25),
+				base + Vector2(ancho * 0.5, -alto_ped),
+				base + Vector2(0, -alto_ped + ancho * 0.25),
+			]), piedra_clara)
+			draw_line(
+				base + Vector2(-ancho * 0.5, 0), base + Vector2(ancho * 0.5, 0),
+				piedra_clara, maxf(1.5, lx * 0.03)
+			)
+			var pie := base - Vector2(0, alto_ped)
+			draw_colored_polygon(PackedVector2Array([
+				pie + Vector2(-ancho * 0.22, 0), pie + Vector2(ancho * 0.22, 0),
+				pie + Vector2(ancho * 0.14, -lx * 0.55), pie + Vector2(-ancho * 0.14, -lx * 0.55),
+			]), piedra_clara)
+			draw_circle(pie + Vector2(0, -lx * 0.66), lx * 0.09, piedra_clara)
+			draw_line(
+				pie + Vector2(ancho * 0.1, -lx * 0.5), pie + Vector2(ancho * 0.28, -lx * 0.82),
+				piedra, maxf(1.0, lx * 0.04)
+			)
+			draw_line(
+				pie + Vector2(-ancho * 0.1, -lx * 0.5), pie + Vector2(-ancho * 0.26, -lx * 0.3),
+				piedra, maxf(1.0, lx * 0.04)
+			)
+
+
+## Círculo achatado (elipse) en pantalla: tapas y bases de barriles.
+func _elipse(centro: Vector2, radio: float, achatado: float, color: Color) -> void:
+	draw_set_transform(centro, 0.0, Vector2(1.0, achatado))
+	draw_circle(Vector2.ZERO, radio, color)
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
 # =====================================================================
