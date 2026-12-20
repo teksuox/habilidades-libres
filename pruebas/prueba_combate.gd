@@ -31,28 +31,28 @@ func _ready() -> void:
 	escena._on_hover_pueblo(destino)
 	assert(escena._destino == destino, "El destino debe seguir al ratón con el clic mantenido")
 	escena._on_celda_soltada()
-	escena.mundo_pos = Vector2i(30, 23)
+	escena.mundo_pos = Vector2i(30, 25)
 
 	# --- Fase 1: mundo, movimiento, daño con maestría, laboratorio y turno enemigo ---
 	escena.paginas[0]["habilidades"] = ["chispa", "golpe_neutro", "curacion", "salto", "impulso"]
 	escena.paginas[0]["aptitudes"]["fuego"] = 1
-	escena.mundo_pos = Vector2i(13, 11)
+	escena.mundo_pos = Vector2i(19, 14)
 	escena._iniciar_combate_con(0)
 	await get_tree().process_frame
 	assert(escena.tablero != null, "El tablero debe existir tras comenzar el combate")
 
-	escena._mover_jugador(Vector2i(13, 12))
+	escena._mover_jugador(Vector2i(20, 14))
 	assert(escena.jugador["pm"] == 2, "Mover una casilla debe gastar 1 PM")
 
 	escena._seleccionar_hechizo("chispa")
-	escena._on_celda_clicada(Vector2i(12, 11))
+	escena._on_celda_clicada(Vector2i(18, 14))
 	await get_tree().process_frame
 	assert(escena.jugador["pa"] == 3, "Chispa debe gastar 3 PA")
 	assert(escena.enemigos[0]["hp"] == 30, "12 de base + 3 de maestría = 15 de daño")
 
 	escena._on_laboratorio_toggled(true)
 	escena._seleccionar_hechizo("salto")
-	escena._on_celda_clicada(Vector2i(14, 12))
+	escena._on_celda_clicada(Vector2i(20, 15))
 	await get_tree().process_frame
 	escena._terminar_turno()
 	assert(escena.jugador["pa"] == 6, "El laboratorio restaura PA")
@@ -68,12 +68,12 @@ func _ready() -> void:
 
 	# --- Fase 2: sinergia Fuego + Aire = +20% de daño ---
 	escena.paginas[0]["habilidades"] = ["chispa", "rafaga", "golpe_neutro"]
-	escena.mundo_pos = Vector2i(13, 11)
+	escena.mundo_pos = Vector2i(19, 14)
 	escena._iniciar_combate_con(0)
 	await get_tree().process_frame
-	escena._mover_jugador(Vector2i(13, 12))
+	escena._mover_jugador(Vector2i(20, 14))
 	escena._seleccionar_hechizo("chispa")
-	escena._on_celda_clicada(Vector2i(12, 11))
+	escena._on_celda_clicada(Vector2i(18, 14))
 	await get_tree().process_frame
 	# base 12 + 3 (maestría) = 15; x1.2 = 18 de daño.
 	assert(escena.enemigos[0]["hp"] == 27, "Vendaval ardiente debe aplicar +20% de daño")

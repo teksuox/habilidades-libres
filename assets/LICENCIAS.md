@@ -79,3 +79,16 @@ Licencia CC0 1.0: <https://creativecommons.org/publicdomain/zero/1.0/>
   - `personajes/male_01.png`, `male_02.png`, `male_03.png`, `female_01.png`,
     `female_02.png`: hojas de 96×128 (3 fotogramas de caminata × 4 direcciones).
   - `enemigos/enemy_01.png`, `enemy_02.png`, `enemy_03.png`: muñecos del mapa.
+  - `npcs/`: un sprite por NPC del pueblo, todos del mismo pack (hojas de
+    96×128, 3 fotogramas de caminata × 4 direcciones). Origen de cada copia:
+    - `npc_fuego.png` ← `Female/Female 04-1.png` (Ignara)
+    - `npc_agua.png` ← `Male/Male 04-1.png` (Maren)
+    - `npc_tierra.png` ← `Male/Male 17-1.png` (Gravin)
+    - `npc_aire.png` ← `Female/Female 15-1.png` (Zéfira)
+    - `npc_neutro.png` ← `Male/Male 15-1.png` (Nexo)
+    - `npc_soporte.png` ← `Female/Female 16-1.png` (Lumina)
+    - `npc_movilidad.png` ← `Female/Female 25-1.png` (Trisca)
+    - `npc_habilidades.png` ← `Japanese school characters/teachers/Headmaster male.png`
+      (Maestro de habilidades)
+    - `npc_sanadora.png` ← `Female/Female 05-1.png` (Sanadora)
+    - `npc_guia.png` ← `Male/Male 14-1.png` (Guía)

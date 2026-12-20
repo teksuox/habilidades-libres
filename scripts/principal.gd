@@ -810,13 +810,18 @@ func _reiniciar_mundo() -> void:
 	for npc in mundo_npcs:
 		ocupadas[npc["pos"]] = true
 	# Extras: Sanadora y Guía en el primer hueco libre.
-	var sanadora := {"nombre": "Sanadora", "tipo": "sanadora"}
+	var sanadora := {
+		"nombre": "Sanadora",
+		"tipo": "sanadora",
+		"archivo": "res://assets/pipoya/npcs/npc_sanadora.png",
+	}
 	sanadora["pos"] = _hueco_cercano(Mapas.JUGADOR_INICIO, ocupadas)
 	ocupadas[sanadora["pos"]] = true
 	mundo_npcs.append(sanadora)
 	var guia := {
 		"nombre": "Guía",
 		"tipo": "guia",
+		"archivo": "res://assets/pipoya/npcs/npc_guia.png",
 		"mensaje": "Leyenda de la isla: NO %s · NE %s · SO %s · SE %s · Centro %s." % [
 			NOMBRES_ZONA["bosque"], NOMBRES_ZONA["desierto"], NOMBRES_ZONA["pantano"],
 			NOMBRES_ZONA["nieve"], NOMBRES_ZONA["ciudad"],
@@ -1084,7 +1089,8 @@ func _camino_hacia(destino: Vector2i) -> Array:
 
 ## BFS genérico entre dos celdas. `ocupadas` son celdas que no se pueden pisar
 ## (además de los obstáculos del mapa). Devuelve el camino sin el punto de
-## partida, o [] si no hay ruta.
+## partida, o [] si no hay ruta. El camino sale suavizado (string pulling) para
+## que no se vea en escalera.
 func _buscar_camino(desde: Vector2i, hasta: Vector2i, ocupadas: Dictionary = {}) -> Array:
 	if desde == hasta:
 		return []
@@ -1109,7 +1115,78 @@ func _buscar_camino(desde: Vector2i, hasta: Vector2i, ocupadas: Dictionary = {})
 	while paso != desde:
 		camino.push_front(paso)
 		paso = padres[paso]
-	return camino
+	return _suavizar_camino(desde, camino, ocupadas)
+
+
+## "String pulling": recorta el camino en escalera del BFS. Desde un ancla salta
+## al nodo más lejano que se vea en línea recta libre, así quedan pocos tramos
+## rectos (a veces en diagonal) en vez de muchos pasos de una celda.
+## Mantiene el mismo contrato: Array de Vector2i sin la celda de partida.
+func _suavizar_camino(desde: Vector2i, camino: Array, ocupadas: Dictionary) -> Array:
+	if camino.size() <= 1:
+		return camino
+	var suave: Array = []
+	var ancla := desde
+	var i := 0
+	while i < camino.size():
+		# El siguiente nodo siempre es visible (BFS de 4 direcciones), así que
+		# `mas_lejos` avanza al menos uno y el bucle termina.
+		var mas_lejos := i
+		for j in range(camino.size() - 1, i, -1):
+			if _linea_libre(ancla, camino[j], ocupadas):
+				mas_lejos = j
+				break
+		suave.append(camino[mas_lejos])
+		ancla = camino[mas_lejos]
+		i = mas_lejos + 1
+	return suave
+
+
+## Celdas que cruza el segmento desde→hasta sobre la rejilla (supercover):
+## incluye las dos celdas laterales cuando la línea pasa justo por una esquina,
+## y la propia celda de partida como primer elemento.
+func _linea_supercover(desde: Vector2i, hasta: Vector2i) -> Array:
+	var celdas: Array = [desde]
+	var nx := absi(hasta.x - desde.x)
+	var ny := absi(hasta.y - desde.y)
+	var sx := signi(hasta.x - desde.x)
+	var sy := signi(hasta.y - desde.y)
+	var p := desde
+	var ix := 0
+	var iy := 0
+	while ix < nx or iy < ny:
+		# Compara los instantes de cruce de cada eje sin usar flotantes.
+		var decision := (1 + 2 * ix) * ny - (1 + 2 * iy) * nx
+		if decision == 0:
+			# Cruce exacto por una esquina: se tocan las dos celdas ortogonales.
+			celdas.append(p + Vector2i(sx, 0))
+			celdas.append(p + Vector2i(0, sy))
+			p += Vector2i(sx, sy)
+			ix += 1
+			iy += 1
+		elif decision < 0:
+			p += Vector2i(sx, 0)
+			ix += 1
+		else:
+			p += Vector2i(0, sy)
+			iy += 1
+		celdas.append(p)
+	return celdas
+
+
+## ¿El segmento desde→hasta solo cruza celdas libres? Comprueba TODAS las celdas
+## que toca la línea (supercover), incluidas las diagonales que rozan esquinas,
+## para no colarse entre dos obstáculos que solo se tocan en un vértice.
+## La celda de partida se ignora: es de donde se sale.
+func _linea_libre(desde: Vector2i, hasta: Vector2i, ocupadas: Dictionary) -> bool:
+	for c in _linea_supercover(desde, hasta):
+		if c == desde:
+			continue
+		if not _en_tablero(c):
+			return false
+		if Mapas.bloquea(c) or ocupadas.has(c):
+			return false
+	return true
 
 
 ## Celdas ocupadas en el pueblo por enemigos y NPCs (el jugador no las pisa).
@@ -1132,14 +1209,19 @@ func _avanzar_hacia_destino() -> void:
 		_recalcular_camino()
 	if _camino.is_empty():
 		return
-	var siguiente: Vector2i = _camino[0]
+	# La ruta va suavizada: el waypoint puede estar a varias celdas. Se avanza
+	# UNA celda siguiendo la línea recta hacia él (el segundo punto del
+	# supercover siempre es un vecino ortogonal de la casilla actual).
+	var tramo := _linea_supercover(mundo_pos, _camino[0])
+	var siguiente: Vector2i = _camino[0] if tramo.size() < 2 else tramo[1]
 	if Mapas.bloquea(siguiente) or _ocupada_pueblo(siguiente):
 		_cancelar_destino()
 		return
 	mundo_pos = siguiente
 	_celda_logica_vista = siguiente
 	_pos_continua = Vector2(siguiente)
-	_camino.pop_front()
+	if siguiente == _camino[0]:
+		_camino.pop_front()
 	if _camino.is_empty():
 		_destino = Vector2i(-1, -1)
 		tablero.caminando = false
@@ -1151,7 +1233,11 @@ func _avanzar_hacia_destino() -> void:
 ## constante (celdas/segundo) sin saltar al centro de cada casilla.
 func _mover_jugador_continuo(delta: float) -> void:
 	if _destino == mundo_pos:
+		# Ya estamos en el destino: se descarta también la ruta sobrante (con
+		# el suavizado el waypoint antiguo puede estar lejos).
 		_destino = Vector2i(-1, -1)
+		_camino = []
+		_recalcular_pendiente = false
 		tablero.caminando = false
 		return
 	if _camino.is_empty():
@@ -1160,10 +1246,18 @@ func _mover_jugador_continuo(delta: float) -> void:
 		if _camino.is_empty():
 			return
 	var restante := velocidad_celdas * delta
+	# Ocupación de este fotograma (enemigos y NPC): no cambia dentro del bucle.
+	var ocupadas := _ocupadas_pueblo()
 	while restante > 0.0 and not _camino.is_empty():
 		var siguiente: Vector2i = _camino[0]
 		# No entra en casillas bloqueadas ni ocupadas por un enemigo.
-		if Mapas.bloquea(siguiente) or _ocupada_pueblo(siguiente):
+		if Mapas.bloquea(siguiente) or ocupadas.has(siguiente):
+			_cancelar_destino()
+			return
+		# La ruta va suavizada y puede tener tramos en diagonal: se comprueba
+		# toda la línea (supercover) y no solo el waypoint, para no rozar
+		# esquinas ocupadas al cortar entre dos casillas.
+		if not _linea_libre(mundo_pos, siguiente, ocupadas):
 			_cancelar_destino()
 			return
 		var dif := Vector2(siguiente) - _pos_continua
@@ -1234,8 +1328,10 @@ func _actualizar_enemigos_errantes(delta: float) -> void:
 		var restante := VELOCIDAD_ERRANTE * delta
 		while restante > 0.0 and not camino.is_empty():
 			var siguiente: Vector2i = camino[0]
-			# No pisa al jugador ni a otro monstruo: se detiene y buscará otra ruta.
-			if _jugador_en(siguiente) or _ocupada_por_otro_enemigo(i, siguiente):
+			# No pisa al jugador ni a otro monstruo y, como la ruta va suavizada
+			# (con tramos en diagonal), tampoco cruza sus casillas al cortar
+			# esquinas: se comprueba la línea entera con supercover.
+			if not _linea_libre(e["pos"], siguiente, _ocupadas_enemigos_errantes(i)):
 				camino.clear()
 				_enemigos_espera[i] = randf_range(0.4, 1.2)
 				pos_cont = Vector2(e["pos"])

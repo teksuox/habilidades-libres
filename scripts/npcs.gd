@@ -27,6 +27,7 @@ extends RefCounted
 ##   color       color hex acorde a su elemento
 ##   icono       símbolo textual de una sola pieza
 ##   apariencia  id de Personajes.APARIENCIAS
+##   archivo     ruta res:// del spritesheet de Pipoya (96x128) que lo dibuja
 ##   saludo      frase al hablar por primera vez
 ##   despedida   frase al terminar
 ##   descripcion resumen corto de lo que enseña
@@ -52,6 +53,7 @@ const NPCS := [
 		"color": "#e8643a",
 		"icono": "♨",
 		"apariencia": "female_01",
+		"archivo": "res://assets/pipoya/npcs/npc_fuego.png",
 		"saludo": "Bienvenido a la forja. Aquí el fuego enseña antes de herir.",
 		"despedida": "Que tus llamas nunca se apaguen... salvo cuando toque.",
 		"descripcion": "Maestra del fuego: daño directo y áreas ardientes.",
@@ -67,6 +69,7 @@ const NPCS := [
 		"color": "#3a8fe8",
 		"icono": "≈",
 		"apariencia": "male_02",
+		"archivo": "res://assets/pipoya/npcs/npc_agua.png",
 		"saludo": "El agua escucha antes de golpear. ¿Qué traes?",
 		"despedida": "Fluye, no forces.",
 		"descripcion": "Maestro del agua: daño, curación y robo de vida.",
@@ -82,6 +85,7 @@ const NPCS := [
 		"color": "#b08a4a",
 		"icono": "▲",
 		"apariencia": "male_03",
+		"archivo": "res://assets/pipoya/npcs/npc_tierra.png",
 		"saludo": "Pisa fuerte y no te moverán. Mira lo que la roca puede hacer.",
 		"despedida": "La piedra recuerda cada paso. Deja el tuyo.",
 		"descripcion": "Maestro de la tierra: golpes contundentes, empujes y escudos.",
@@ -97,6 +101,7 @@ const NPCS := [
 		"color": "#4fc98a",
 		"icono": "↻",
 		"apariencia": "female_02",
+		"archivo": "res://assets/pipoya/npcs/npc_aire.png",
 		"saludo": "¡Rápido, rápido! El viento no espera a los lentos.",
 		"despedida": "Si dudas, muévete: el viento suele decidir por ti.",
 		"descripcion": "Maestra del aire: alcance largo, empujes y tormentas.",
@@ -112,6 +117,7 @@ const NPCS := [
 		"color": "#b9b9c8",
 		"icono": "★",
 		"apariencia": "male_01",
+		"archivo": "res://assets/pipoya/npcs/npc_neutro.png",
 		"saludo": "No tomo partido. Pruebo lo que funciona. ¿Empezamos?",
 		"despedida": "Mide, prueba y decide. Eso es todo.",
 		"descripcion": "Maestro del neutro: ataques precisos y baratos.",
@@ -127,6 +133,7 @@ const NPCS := [
 		"color": "#d8b94a",
 		"icono": "♥",
 		"apariencia": "female_01",
+		"archivo": "res://assets/pipoya/npcs/npc_soporte.png",
 		"saludo": "Antes de ganar, aprende a no caer. Te enseño a sostenerte.",
 		"despedida": "Cuídate; vuelve cuando necesites un respiro.",
 		"descripcion": "Maestra del soporte: curaciones, escudos y ayudas.",
@@ -142,6 +149,7 @@ const NPCS := [
 		"color": "#9a7ad8",
 		"icono": "→",
 		"apariencia": "female_02",
+		"archivo": "res://assets/pipoya/npcs/npc_movilidad.png",
 		"saludo": "¿Quieres llegar antes? Aprende a ir donde nadie te espera.",
 		"despedida": "¡Nos vemos al otro lado!",
 		"descripcion": "Maestra de la movilidad: saltos, teletransportes y PM.",
@@ -157,6 +165,7 @@ const NPCS := [
 		"color": "#e6c86e",
 		"icono": "◆",
 		"apariencia": "male_02",
+		"archivo": "res://assets/pipoya/npcs/npc_habilidades.png",
 		"saludo": "¿Quieres probar todas tus habilidades en un mismo sitio? Aquí está la pantalla completa.",
 		"despedida": "Elige, combina y vuelve al pueblo a probarlo.",
 		"descripcion": "Abre la pantalla completa de habilidades y aptitudes.",

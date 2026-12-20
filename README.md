@@ -57,7 +57,7 @@ prototipo-godot/
 └─ scripts/
    ├─ principal.gd            # Estado del juego, flujo, reglas, IA y UI
    ├─ tablero.gd              # Mundo: cámara, minimapa, terreno y sprites
-   ├─ mapas.gd                # Isla 61x45: 4 zonas + ciudad
+   ├─ mapas.gd                # Isla 81x61: 4 zonas + ciudad
    ├─ configuracion.gd        # Bases del juego: stats genéricas y elementos
    ├─ datos.gd                # Hechizos, escuelas y sinergias
    ├─ aptitudes.gd            # Catálogo de aptitudes

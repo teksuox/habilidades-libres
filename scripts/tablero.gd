@@ -16,7 +16,7 @@ extends Control
 ##  - Mapa completo (por defecto): encaja todo el mapa en el Control. Es la que
 ##    usa el combate.
 ##  - Cámara que sigue al jugador (seguir_jugador = true): escala fija (rombo
-##    de 56-72 px de ancho) centrada en el personaje, con recorte en los bordes
+##    de 30-72 px de ancho) centrada en el personaje, con recorte en los bordes
 ##    del mapa y un minimapa ortogonal en la esquina superior derecha. Es la de
 ##    exploración.
 
@@ -33,14 +33,21 @@ const COLOR_TEXTO := Color(1, 1, 1)
 const COLOR_REJILLA := Color(0.067, 0.078, 0.102, 0.55)
 
 # --- Cámara de seguimiento ---
-# Con la cámara activa se ven ~18 celdas de ancho. El tamaño de celda no
+# Con la cámara activa se ven ~24 celdas de ancho. El tamaño de celda no
 # depende del tamaño del mundo: el mapa puede crecer sin cambiar el zoom.
-const CELDAS_VISIBLES := 18.0
+const CELDAS_VISIBLES := 24.0
 # Ancho del rombo de celda con la cámara activa (el alto siempre es la mitad).
-const CELDA_ANCHA_MIN := 56.0
+# Un mínimo bajo deja las casillas pequeñas incluso en ventanas estrechas.
+const CELDA_ANCHA_MIN := 30.0
 const CELDA_ANCHA_MAX := 72.0
 # Aspecto isométrico 2:1: alto = ancho * RELACION_ISO.
 const RELACION_ISO := 0.5
+
+# --- Hierba animada sobre el caché ---
+# El suelo estático se cachea, así que el viento se repinta solo alrededor del
+# jugador: radio Manhattan en celdas y tope de celdas para acotar el coste.
+const HIERBA_RADIO := 6
+const HIERBA_MAX_CELDAS := 40
 
 # --- Minimapa (solo con la cámara activa) ---
 const MINIMAPA_MARGEN := 10.0
@@ -60,11 +67,31 @@ const RUTA_ENEMIGO_1 := "res://assets/pipoya/enemigos/enemy_01.png"
 const RUTA_ENEMIGO_2 := "res://assets/pipoya/enemigos/enemy_02.png"
 const RUTA_ENEMIGO_3 := "res://assets/pipoya/enemigos/enemy_03.png"
 
-# Fotogramas de los sprites de Pipoya: 32x32, 3 columnas por dirección.
+# Sprites de Pipoya: 32x32, 3 columnas x 4 filas (una fila por dirección).
+# Orden de filas verificado recortando la hoja: 0 abajo (frente), 1 izquierda,
+# 2 derecha y 3 arriba (espalda).
 const TAM_JUGADOR := 32
 const TAM_MONSTRUO := 32
+# Tamaño de los personajes respecto al ancho de celda (lx): el jugador ocupa
+# claramente más de una casilla y los monstruos algo menos, al estilo Wakfu.
+const ESCALA_JUGADOR := 1.8
+const ESCALA_MONSTRUO := 1.4
+# Los NPC del pueblo ocupan algo menos que el jugador para que la plaza respire.
+const ESCALA_NPC := 1.35
+# Velocidad del ciclo de caminata (fotogramas por segundo) de los NPC quietos.
+const VELOCIDAD_ANIM_NPC := 5.0
 const FRAMES := 3
-const VELOCIDAD_ANIM := 0.18
+const DIR_ABAJO := 0
+const DIR_IZQUIERDA := 1
+const DIR_DERECHA := 2
+const DIR_ARRIBA := 3
+# Celdas recorridas por fotograma de caminata: el ciclo va ligado a la
+# distancia, así que su ritmo sigue la velocidad real de desplazamiento.
+const PASO_ANIM := 0.6
+# Salto mayor que este (en celdas) se trata como teletransporte/aparición.
+const SALTO_MAX := 1.5
+# Tiempo quieto tras el que el monstruo vuelve a la pose neutra.
+const ESPERA_NEUTRA := 0.12
 # El atlas de Kenney (roguelike) tiene celdas de 16 px con 1 px de margen.
 const PASO_ATLAS := 17
 
@@ -91,6 +118,9 @@ var seguir_jugador := false:
 			queue_redraw()
 var _tiempo := 0.0
 var _acumulado_redibujo := 0.0
+# Comparador de profundidad listo para reutilizar: evita crear una lambda por
+# cubo en cada _draw.
+var _cmp_profundidad: Callable
 
 # --- Caché del suelo estático -------------------------------------------
 # El terreno se dibuja una vez en un SubViewport y luego se pinta como una
@@ -101,6 +131,9 @@ var mostrar_minimapa := true
 var _cache: SubViewport
 var _cache_lx := 0.0
 var _cache_listo := false
+# Desfase entre el origen del caché y el del tablero principal: se compensa al
+# dibujar la textura para que suelo, personajes y monstruos queden alineados.
+var _cache_desfase := Vector2.ZERO
 # Ruta del spritesheet idle del personaje elegido (la fija principal.gd).
 var ruta_jugador := RUTA_JUGADOR
 
@@ -112,14 +145,26 @@ var _tex_roca_grande: Texture2D
 var _atlas_rogue: Texture2D
 var _tex_jugador: Texture2D
 var _tex_enemigos: Array = []
+# Texturas de NPC por ruta res://, cargadas una sola vez (null si no existen).
+var _tex_npcs: Dictionary = {}
 
 # Imagen base del minimapa cacheada (1 px por celda). Solo se regenera si
 # cambia el tamaño del mundo; los marcadores se dibujan aparte cada frame.
 var _mini_textura: ImageTexture = null
 var _mini_tam := Vector2i.ZERO
 
-var _frame := 0
-var _tiempo_anim := 0.0
+var _frame := 1
+# --- Orientación y animación por distancia ---
+# La fila de la hoja se deduce del desplazamiento en pantalla y se conserva al
+# parar; el fotograma avanza con la distancia recorrida, no con el reloj.
+var _dir_jugador := DIR_ABAJO
+var _ultima_pos_jugador := Vector2.INF
+var _dist_jugador := 0.0
+var _dir_enemigos: Dictionary = {}
+var _dist_enemigos: Dictionary = {}
+var _frame_enemigos: Dictionary = {}
+var _ultima_pos_enemigos: Dictionary = {}
+var _espera_enemigos: Dictionary = {}
 
 
 func _ready() -> void:
@@ -132,6 +177,7 @@ func _ready() -> void:
 	clip_contents = true
 	resized.connect(queue_redraw)
 	_cargar_texturas()
+	_cmp_profundidad = _orden_profundidad
 
 
 func _cargar_texturas() -> void:
@@ -154,14 +200,7 @@ func _cargar(ruta: String) -> Texture2D:
 
 func _process(delta: float) -> void:
 	_tiempo += delta
-	# Ciclo de caminata continuo: el fotograma sale del tiempo acumulado, así no
-	# se congela entre pasos. Parado se vuelve a la pose neutra (fotograma 1).
-	if caminando:
-		_tiempo_anim += delta
-		_frame = int(_tiempo_anim / VELOCIDAD_ANIM) % FRAMES
-	else:
-		_tiempo_anim = 0.0
-		_frame = 1
+	_actualizar_animaciones(delta)
 	# Al caminar hace falta máxima fluidez; quieto basta con ~30 fps para
 	# la hierba mecida y los monstruos errantes.
 	if caminando:
@@ -173,12 +212,71 @@ func _process(delta: float) -> void:
 			queue_redraw()
 
 
+## Orientación y ciclo de caminata del jugador y de los monstruos a partir del
+## desplazamiento de su posición visual. La fila de la hoja se conserva al
+## parar y el fotograma avanza con la distancia recorrida.
+func _actualizar_animaciones(delta: float) -> void:
+	if zoom_forzado > 0.0:
+		return  # la instancia del caché no dibuja personajes
+	# --- Jugador ---
+	var pos := _centro_jugador()
+	var dif := pos - _ultima_pos_jugador
+	_ultima_pos_jugador = pos
+	var largo := dif.length()
+	if largo > SALTO_MAX:
+		# Teletransporte o primer frame: conserva la orientación y reinicia el ciclo.
+		_dist_jugador = 0.0
+	elif largo > 0.0001:
+		_dir_jugador = _direccion_de(dif, _dir_jugador)
+		_dist_jugador += largo
+	_frame = int(_dist_jugador / PASO_ANIM) % FRAMES if caminando else 1
+
+	# --- Monstruos (misma hoja de 3x4) ---
+	for i in enemigos.size():
+		var e: Dictionary = enemigos[i]
+		if int(e.get("hp", 1)) <= 0:
+			continue
+		var pos_e := Vector2(e["pos"])
+		if usar_visuales and enemigos_visuales.has(i):
+			pos_e = enemigos_visuales[i]
+		var anterior: Vector2 = _ultima_pos_enemigos.get(i, pos_e)
+		_ultima_pos_enemigos[i] = pos_e
+		var dif_e := pos_e - anterior
+		var largo_e := dif_e.length()
+		var dir: int = _dir_enemigos.get(i, DIR_ABAJO)
+		var dist: float = _dist_enemigos.get(i, 0.0)
+		var espera := 0.0
+		if largo_e > SALTO_MAX:
+			dist = 0.0
+		elif largo_e > 0.0001:
+			dir = _direccion_de(dif_e, dir)
+			dist += largo_e
+		else:
+			espera = float(_espera_enemigos.get(i, 0.0)) + delta
+		_dir_enemigos[i] = dir
+		_dist_enemigos[i] = dist
+		_espera_enemigos[i] = espera
+		_frame_enemigos[i] = int(dist / PASO_ANIM) % FRAMES if espera < ESPERA_NEUTRA else 1
+
+
+## Fila de la hoja para un desplazamiento en celdas del mundo. Se proyecta el
+## delta a pantalla para que la orientación coincida con lo que se ve en el
+## isométrico: abajo, izquierda, derecha o arriba.
+func _direccion_de(delta: Vector2, actual: int) -> int:
+	var pantalla := Vector2(delta.x - delta.y, (delta.x + delta.y) * RELACION_ISO)
+	if absf(pantalla.x) < 0.0001 and absf(pantalla.y) < 0.0001:
+		return actual
+	if absf(pantalla.x) >= absf(pantalla.y):
+		return DIR_DERECHA if pantalla.x > 0.0 else DIR_IZQUIERDA
+	return DIR_ABAJO if pantalla.y > 0.0 else DIR_ARRIBA
+
+
 # =====================================================================
 # Cámara y proyección isométrica
 # =====================================================================
 
 ## Ancho en píxeles del rombo de cada celda. Con la cámara activa es fijo
-## (entre 56 y 72 px) para que el zoom no dependa del tamaño del mundo; sin
+## (entre 30 y 72 px) para que el zoom no dependa del tamaño del mundo; sin
 ## cámara se encoge lo necesario para que todo el mapa quepa en el Control.
 func _lado() -> float:
 	if zoom_forzado > 0.0:
@@ -331,9 +429,15 @@ func _rango_visible(lx: float, ly: float, origen: Vector2) -> Rect2i:
 ## ¿El rombo de la celda toca el Control? La caja de la vista es un rectángulo
 ## girado: este test descarta las esquinas que el rectángulo engloba de más.
 func _rombo_visible(c: Vector2i, lx: float, ly: float, origen: Vector2) -> bool:
+	# Misma prueba que intersección de Rect2 (sin bordes) pero sin crear cajas:
+	# es una de las comprobaciones más repetidas de _draw.
 	var centro := _centro_celda(c, lx, ly, origen)
-	var caja := Rect2(centro - Vector2(lx * 0.5, ly * 0.5), Vector2(lx, ly))
-	return caja.intersects(Rect2(Vector2(-1, -1), size + Vector2(2, 2)))
+	var hx := lx * 0.5
+	var hy := ly * 0.5
+	return (
+		centro.x - hx < size.x + 1.0 and centro.x + hx > -1.0
+		and centro.y - hy < size.y + 1.0 and centro.y + hy > -1.0
+	)
 
 
 ## ¿El punto cae dentro del Control (con margen)? Evita dibujar personajes
@@ -341,7 +445,10 @@ func _rombo_visible(c: Vector2i, lx: float, ly: float, origen: Vector2) -> bool:
 func _visible(p: Vector2, margen: float) -> bool:
 	if size.x <= 0.0 or size.y <= 0.0:
 		return false
-	return Rect2(Vector2(-margen, -margen), size + Vector2(margen, margen) * 2.0).has_point(p)
+	return (
+		p.x >= -margen and p.x < size.x + margen
+		and p.y >= -margen and p.y < size.y + margen
+	)
 
 
 func _draw() -> void:
@@ -361,7 +468,9 @@ func _draw() -> void:
 	_preparar_cache(lx)
 	if _cache_listo and _cache:
 		# Suelo estático cacheado: un solo comando para todo el mapa.
-		draw_texture_rect(_cache.get_texture(), Rect2(origen, Vector2(_cache.size)), false)
+		draw_texture_rect(_cache.get_texture(), Rect2(origen - _cache_desfase, Vector2(_cache.size)), false)
+		# El caché no puede mecerse: encima se repinta el viento cerca del jugador.
+		_dibujar_hierba_animada(lx, ly, origen)
 		_dibujar_resaltados_visibles(lx, ly, origen)
 
 	# Recorrido por diagonales: todo lo que tiene x + y = d se dibuja antes que
@@ -379,10 +488,12 @@ func _draw() -> void:
 				_dibujar_resaltados(c, lx, ly, origen)
 				if not seguir_jugador:
 					draw_polyline(_rombo_cerrado(c, lx, ly, origen), COLOR_REJILLA, 1.0)
-		var lista: Array = entidades[d]
+		var lista = entidades[d]
+		if lista == null:
+			continue
 		if lista.size() > 1:
 			# Orden fino dentro de la diagonal: lo que está más atrás, primero.
-			lista.sort_custom(func(a, b): return float(a["_d"]) < float(b["_d"]))
+			lista.sort_custom(_cmp_profundidad)
 		for e in lista:
 			_dibujar_entidad(e, fuente, lx, ly, origen)
 
@@ -394,10 +505,9 @@ func _draw() -> void:
 ## Reúne obstáculos, jugador, enemigos y NPCs en cubos indexados por la parte
 ## entera de su profundidad (x + y). Sin ordenaciones por frame.
 func _cubos_entidades(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> Array:
+	# Cubos perezosos: solo se crea el array de las diagonales con entidades.
 	var cubos: Array = []
 	cubos.resize(Mapas.ANCHO + Mapas.ALTO + 1)
-	for i in cubos.size():
-		cubos[i] = []
 	var margen := vista.grow(1)
 
 	# Obstáculos: un margen de una celda deja entrar los sprites altos que
@@ -405,15 +515,18 @@ func _cubos_entidades(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> A
 	for c in obstaculos:
 		if not _en_tablero(c) or not margen.has_point(c):
 			continue
-		if str(Mapas.tipo_en(c)["nombre"]) == "Agua":
-			continue  # el agua ya se dibuja como suelo
+		# Visibilidad antes que el tipo de terreno: descarta casi todo el mapa
+		# con la cámara activa y evita consultar el terreno de lo que no se ve.
 		if not _rombo_visible(c, lx, ly, origen):
 			continue
+		if Mapas.tipo_en(c)["nombre"] == "Agua":
+			continue  # el agua ya se dibuja como suelo
 		_agregar_entidad(cubos, float(c.x + c.y), {"tipo": "obstaculo", "celda": c})
 
-	# Jugador (posición continua si hay visuales).
+	# Jugador (posición continua si hay visuales). Margen amplio: el sprite es
+	# más alto que una celda y no debe aparecer cortado en el borde de la vista.
 	var pj := _centro_jugador()
-	if _visible(_proyectar(pj.x + 0.5, pj.y + 0.5, lx, ly, origen), lx):
+	if _visible(_proyectar(pj.x + 0.5, pj.y + 0.5, lx, ly, origen), lx * 2.0):
 		_agregar_entidad(cubos, pj.x + pj.y, {"tipo": "jugador"})
 
 	# Enemigos vivos.
@@ -424,7 +537,7 @@ func _cubos_entidades(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> A
 		var pos := Vector2(e["pos"])
 		if usar_visuales and enemigos_visuales.has(i):
 			pos = enemigos_visuales[i]
-		if not _visible(_proyectar(pos.x + 0.5, pos.y + 0.5, lx, ly, origen), lx):
+		if not _visible(_proyectar(pos.x + 0.5, pos.y + 0.5, lx, ly, origen), lx * 1.6):
 			continue
 		_agregar_entidad(cubos, pos.x + pos.y, {"tipo": "enemigo", "indice": i, "datos": e})
 
@@ -437,14 +550,17 @@ func _cubos_entidades(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> A
 	return cubos
 
 
-## Inserta una entidad en el cubo de su profundidad.
+## Inserta una entidad en el cubo de su profundidad (creándolo si hace falta).
 func _agregar_entidad(cubos: Array, profundidad: float, datos: Dictionary) -> void:
 	# +1: el sprite se apoya en el borde frontal de su rombo, así que se dibuja
 	# después del suelo de su propia diagonal y no queda tapado al moverse.
 	var d := profundidad + 1.0
 	datos["_d"] = d
 	var i := clampi(int(floorf(d)), 0, cubos.size() - 1)
-	var cubo: Array = cubos[i]
+	var cubo = cubos[i]
+	if cubo == null:
+		cubo = []
+		cubos[i] = cubo
 	cubo.append(datos)
 
 
@@ -461,6 +577,11 @@ func _dibujar_entidad(e: Dictionary, fuente: Font, lx: float, ly: float, origen:
 			_dibujar_npc(e["npc"], fuente, lx, ly, origen)
 
 
+## Comparador de profundidad dentro de un cubo (se reutiliza cada frame).
+func _orden_profundidad(a: Dictionary, b: Dictionary) -> bool:
+	return float(a["_d"]) < float(b["_d"])
+
+
 # =====================================================================
 # Terreno
 # =====================================================================
@@ -470,7 +591,7 @@ func _dibujar_entidad(e: Dictionary, fuente: Font, lx: float, ly: float, origen:
 ## sigue siendo un obstáculo para la lógica (la define principal.gd); aquí
 ## solo se pinta.
 func _tipo_suelo(c: Vector2i) -> String:
-	match str(Mapas.tipo_en(c)["nombre"]):
+	match Mapas.tipo_en(c)["nombre"]:
 		"Agua":
 			return "agua"
 		"Camino":
@@ -645,6 +766,41 @@ func _dibujar_matas_y_flores(
 			_dibujar_flor(punto, tam, fase, _color_flor(h))
 		else:
 			_dibujar_mata(punto, tam, fase)
+
+
+## Capa ligera de hierba mecida encima del caché estático. El caché no puede
+## animarse sin rehacerse, así que se repinta el viento solo en un rombo de
+## celdas alrededor del jugador (radio Manhattan fijo y tope de celdas) con dos
+## trazos por mata: coste acotado y siempre por debajo de las entidades.
+func _dibujar_hierba_animada(lx: float, ly: float, origen: Vector2) -> void:
+	if not ambiente:
+		return
+	var pj := _centro_jugador()
+	var cx := floori(pj.x)
+	var cy := floori(pj.y)
+	var dibujadas := 0
+	# Por anillos: primero lo más cercano al jugador y se corta al llegar al tope.
+	for radio in range(HIERBA_RADIO + 1):
+		for dx in range(-radio, radio + 1):
+			var dy := radio - absi(dx)
+			if _mata_animada(Vector2i(cx + dx, cy + dy), lx, ly, origen):
+				dibujadas += 1
+			if dy != 0 and _mata_animada(Vector2i(cx + dx, cy - dy), lx, ly, origen):
+				dibujadas += 1
+			if dibujadas >= HIERBA_MAX_CELDAS:
+				return
+
+
+## Dibuja una mata mecida si la celda es hierba transitable y libre. El hash
+## salpica la capa (no es una alfombra uniforme) y aporta su fase de viento.
+func _mata_animada(c: Vector2i, lx: float, ly: float, origen: Vector2) -> bool:
+	if not _en_tablero(c) or obstaculos.has(c):
+		return false
+	var h := _hash_celda(c)
+	if h % 2 != 0 or _tipo_suelo(c) != "hierba":
+		return false
+	_dibujar_mata(_punto_rombo(c, _punto_celda(c, 11), lx, ly, origen), ly * 0.8, _fase(c, 13))
+	return true
 
 
 ## Mata de tres briznas que se inclina con el viento.
@@ -953,21 +1109,25 @@ func _dibujar_casa(centro: Vector2, lx: float, ly: float) -> void:
 func _dibujar_jugador(fuente: Font, lx: float, ly: float, origen: Vector2) -> void:
 	var pos := _centro_jugador() + Vector2(0.5, 0.5)
 	var centro := _proyectar(pos.x, pos.y, lx, ly, origen)
-	if not _visible(centro, lx):
+	if not _visible(centro, lx * 2.0):
 		return
-	_dibujar_sombra(centro + Vector2(0, ly * 0.3), lx)
+	# El sprite se apoya en la celda (pies en el centro del rombo) y crece hacia
+	# arriba; la sombra va a sus pies, un poco por delante.
+	_dibujar_sombra(centro + Vector2(0, ly * 0.3), lx, 0.3)
 	if _tex_jugador:
-		var region := Rect2(_frame * TAM_JUGADOR, 0, TAM_JUGADOR, TAM_JUGADOR)
-		draw_texture_rect_region(_tex_jugador, _rect_cuadrado(centro - Vector2(0, lx * 0.3), lx * 1.1), region)
+		var region := Rect2(
+			_frame * TAM_JUGADOR, _dir_jugador * TAM_JUGADOR, TAM_JUGADOR, TAM_JUGADOR
+		)
+		draw_texture_rect_region(_tex_jugador, _rect_en_pie(centro, lx, ESCALA_JUGADOR), region)
 	else:
-		draw_circle(centro - Vector2(0, lx * 0.18), lx * 0.22, COLOR_JUGADOR)
+		draw_circle(centro - Vector2(0, lx * ESCALA_JUGADOR * 0.55), lx * 0.3, COLOR_JUGADOR)
 		draw_string(
 			fuente,
-			centro + Vector2(-lx * 0.5, lx * 0.1),
+			centro + Vector2(-lx * 0.5, lx * 0.05),
 			"TÚ",
 			HORIZONTAL_ALIGNMENT_CENTER,
 			lx,
-			int(lx * 0.22),
+			int(lx * 0.24),
 			COLOR_TEXTO
 		)
 
@@ -981,43 +1141,62 @@ func _dibujar_enemigo(
 	if usar_visuales and enemigos_visuales.has(indice):
 		pos = enemigos_visuales[indice]
 	var centro := _proyectar(pos.x + 0.5, pos.y + 0.5, lx, ly, origen)
-	if not _visible(centro, lx):
+	if not _visible(centro, lx * 1.6):
 		return
 	var tex: Texture2D = null
 	if not _tex_enemigos.is_empty():
 		tex = _tex_enemigos[indice % _tex_enemigos.size()]
-	_dibujar_sombra(centro + Vector2(0, ly * 0.3), lx)
+	_dibujar_sombra(centro + Vector2(0, ly * 0.3), lx, 0.24)
 	if tex:
-		var region := Rect2(_frame * TAM_MONSTRUO, 0, TAM_MONSTRUO, TAM_MONSTRUO)
-		draw_texture_rect_region(tex, _rect_cuadrado(centro - Vector2(0, lx * 0.26), lx * 0.9), region)
+		var region := Rect2(
+			int(_frame_enemigos.get(indice, 1)) * TAM_MONSTRUO,
+			int(_dir_enemigos.get(indice, DIR_ABAJO)) * TAM_MONSTRUO,
+			TAM_MONSTRUO,
+			TAM_MONSTRUO
+		)
+		draw_texture_rect_region(tex, _rect_en_pie(centro, lx, ESCALA_MONSTRUO), region)
 	else:
-		draw_circle(centro - Vector2(0, lx * 0.16), lx * 0.2, COLOR_ENEMIGO)
+		draw_circle(centro - Vector2(0, lx * ESCALA_MONSTRUO * 0.55), lx * 0.28, COLOR_ENEMIGO)
 		draw_string(
 			fuente,
-			centro + Vector2(-lx * 0.5, lx * 0.1),
+			centro + Vector2(-lx * 0.5, lx * 0.05),
 			"E%d" % (indice + 1),
 			HORIZONTAL_ALIGNMENT_CENTER,
 			lx,
-			int(lx * 0.2),
+			int(lx * 0.22),
 			COLOR_TEXTO
 		)
-	# Barra de vida (se mantiene siempre, con o sin sprites).
+	# Barra de vida por encima de la cabeza, centrada y legible a cualquier zoom.
 	var ratio := clampf(float(e["hp"]) / float(e["hp_max"]), 0.0, 1.0)
+	var ancho_barra := lx * 0.8
+	var alto_barra := maxf(2.0, lx * 0.09)
 	var barra := Rect2(
-		centro + Vector2(-lx * 0.35, lx * 0.28),
-		Vector2(lx * 0.7, maxf(2.0, lx * 0.08))
+		centro + Vector2(-ancho_barra * 0.5, -lx * ESCALA_MONSTRUO - alto_barra - lx * 0.06),
+		Vector2(ancho_barra, alto_barra)
 	)
 	draw_rect(barra, Color(0.23, 0.11, 0.11))
 	draw_rect(Rect2(barra.position, Vector2(barra.size.x * ratio, barra.size.y)), Color(0.88, 0.39, 0.39))
 
 
-## NPC del pueblo: marcador con el color de su escuela y su inicial.
+## NPC del pueblo: sprite de Pipoya si define "archivo" y la textura carga;
+## si no, marcador con el color de su escuela y su inicial (respaldo).
 func _dibujar_npc(npc: Dictionary, fuente: Font, lx: float, ly: float, origen: Vector2) -> void:
 	var pos := Vector2(npc["pos"]) + Vector2(0.5, 0.5)
 	var centro := _proyectar(pos.x, pos.y, lx, ly, origen)
 	if not _visible(centro, lx):
 		return
 	_dibujar_sombra(centro + Vector2(0, ly * 0.3), lx)
+	var tex := _textura_npc(str(npc.get("archivo", "")))
+	if tex:
+		# Misma hoja 3x4 que jugador y monstruos: fila 0 = frente. El ciclo de
+		# caminata va por tiempo (los NPC no se mueven) y cada uno lleva un
+		# desfase estable según su celda para que no marchen al unísono.
+		var celda := Vector2i(npc["pos"])
+		var fase := float((celda.x * 7 + celda.y * 13) & 1023)
+		var frame := int(_tiempo * VELOCIDAD_ANIM_NPC + fase) % FRAMES
+		var region := Rect2(frame * TAM_MONSTRUO, 0, TAM_MONSTRUO, TAM_MONSTRUO)
+		draw_texture_rect_region(tex, _rect_en_pie(centro, lx, ESCALA_NPC), region)
+		return
 	var color := Color(str(npc.get("color", "#e6c86e")))
 	var r := lx * 0.24
 	var arriba := centro - Vector2(0, lx * 0.16)
@@ -1032,6 +1211,16 @@ func _dibujar_npc(npc: Dictionary, fuente: Font, lx: float, ly: float, origen: V
 		int(lx * 0.3),
 		Color(0.1, 0.08, 0.04)
 	)
+
+
+## Textura de NPC por ruta, cacheada. Devuelve null si la ruta está vacía o el
+## recurso no existe (así el dibujo cae al círculo de color).
+func _textura_npc(ruta: String) -> Texture2D:
+	if ruta == "":
+		return null
+	if not _tex_npcs.has(ruta):
+		_tex_npcs[ruta] = _cargar(ruta)
+	return _tex_npcs[ruta] as Texture2D
 
 
 # =====================================================================
@@ -1068,6 +1257,9 @@ func _preparar_cache(lx: float) -> void:
 	hijo.mostrar_minimapa = false
 	_cache.add_child(hijo)
 	hijo.size = Vector2(ancho, alto)
+	# El caché dibuja el mapa centrado en su viewport: guardamos su origen para
+	# restarlo al dibujar la textura en el tablero principal.
+	_cache_desfase = hijo._origen()
 	_cache_lx = lx
 	var cache_ref := _cache
 	# El SubViewport se renderiza en este frame; damos margen antes de usarlo.
@@ -1080,6 +1272,9 @@ func _preparar_cache(lx: float) -> void:
 
 ## Resaltados de rango/AoE encima del suelo cacheado.
 func _dibujar_resaltados_visibles(lx: float, ly: float, origen: Vector2) -> void:
+	# En exploración casi siempre están vacíos: evita construir el diccionario.
+	if alcanzables.is_empty() and rango_resaltado.is_empty() and aoe_preview.is_empty():
+		return
 	var marcadas := {}
 	for c in alcanzables:
 		marcadas[c] = true
@@ -1248,9 +1443,10 @@ func _celda_atlas(columna: int, fila: int) -> Rect2:
 
 
 ## Sombra elíptica a los pies del personaje (achatada, sin deformar el sprite).
-func _dibujar_sombra(centro: Vector2, lx: float) -> void:
+## `radio` es la fracción de lx que ocupa: crece con los sprites más grandes.
+func _dibujar_sombra(centro: Vector2, lx: float, radio := 0.2) -> void:
 	draw_set_transform(centro, 0.0, Vector2(1.0, 0.4))
-	draw_circle(Vector2.ZERO, lx * 0.2, Color(0, 0, 0, 0.22))
+	draw_circle(Vector2.ZERO, lx * radio, Color(0, 0, 0, 0.22))
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
