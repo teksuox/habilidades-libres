@@ -2238,11 +2238,11 @@ func _rect_en_pie_px(centro: Vector2, tam: float) -> Rect2:
 	return Rect2(centro - Vector2(tam * 0.5, tam * 0.92), Vector2(tam, tam))
 
 
-## Tamaño en píxeles del sprite de un personaje: múltiplo entero del arte de
-## 32 px (pasos) para que el escalado nearest no tiemble entre cuadros ni zooms.
+## Tamaño en píxeles del sprite de un personaje. Es proporcional al ancho de
+## celda en todo el rango de zoom (redondeado a píxel entero): así el personaje
+## mantiene siempre la misma proporción respecto al mundo al acercar o alejar.
 func _tam_sprite(lx: float, escala: float) -> float:
-	var pasos := maxi(1, roundi(lx * escala / float(TAM_JUGADOR)))
-	return float(pasos * TAM_JUGADOR)
+	return maxf(8.0, roundf(lx * escala))
 
 
 ## Hash estable por celda: la variación del terreno no cambia entre redibujados.
