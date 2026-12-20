@@ -218,6 +218,12 @@ var _obst_por_banda: Dictionary = {}
 # profundidad.
 var _props_listos := false
 var _props_por_banda: Dictionary = {}
+# Estatuas-fuente (celdas "Estatua") agrupadas por flood-fill como los
+# edificios: se dibuja UNA fuente monumental por grupo, indexada por banda.
+var _estatuas: Array = []
+var _estatuas_listas := false
+var _estatuas_por_banda: Dictionary = {}
+var _estatua_de: Dictionary = {}
 # Cubos por diagonal reutilizados entre redibujados (se vacían, no se recrean).
 var _cubos: Array = []
 
@@ -501,11 +507,16 @@ func _origen() -> Vector2:
 	if lx <= 0.0:
 		return size * 0.5
 	if recorte.size.x > 0:
-		# Instancia de caché: la esquina noroeste proyectada del sector va al
-		# origen, con margen para la decoración que sobresale del rombo.
-		var esquina := _proyectar(float(recorte.position.x), float(recorte.end.y), lx, ly, Vector2.ZERO)
+		# Instancia de caché: la esquina noroeste de la caja envolvente
+		# proyectada del sector va al origen, con margen para la decoración que
+		# sobresale del rombo. La caja envolvente mezcla dos esquinas: su mínimo
+		# x sale de (x0 - y1) y su mínimo y de (x0 + y0). Usar la esquina oeste
+		# (x0, y1) para ambas desplazaba el sector hacia arriba y dejaba huecos.
 		var margen := CHUNK_MARGEN * lx
-		return -esquina + Vector2(margen, margen)
+		return Vector2(
+			margen - float(recorte.position.x - recorte.end.y) * lx * 0.5,
+			margen - float(recorte.position.x + recorte.position.y) * ly * 0.5
+		)
 	var w := float(Mapas.ANCHO)
 	var h := float(Mapas.ALTO)
 	# Caja envolvente del mapa proyectado: [min_x, max_x] x [0, max_y].
@@ -746,6 +757,10 @@ func _cubos_entidades(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> A
 	objetos += _agregar_bandas_visibles(
 		cubos, _props_por_banda, b0, b1, margen_alto, lx, ly, origen, true
 	)
+	# Estatuas-fuente: hitos altos con su propia profundidad; el culling deja
+	# entrar la cima aunque la base asome por el borde de la vista.
+	_asegurar_estatuas()
+	objetos += _agregar_estatuas(cubos, b0, b1, lx, ly, origen)
 
 	# Jugador (posición continua si hay visuales). Margen amplio: el sprite es
 	# más alto que una celda y no debe aparecer cortado en el borde de la vista.
@@ -868,6 +883,8 @@ func _asegurar_obstaculos() -> void:
 			continue  # el agua ya se dibuja como suelo
 		if nombre == "Casa" and _edificio_de.has(c):
 			continue  # las casas se dibujan agrupadas, una entidad por banda diagonal
+		if nombre == "Estatua":
+			continue  # la fuente monumental se dibuja agrupada (una por grupo)
 		var b: int = c.x + c.y
 		if not _obst_por_banda.has(b):
 			_obst_por_banda[b] = []
@@ -891,6 +908,8 @@ func _dibujar_entidad(e: Dictionary, fuente: Font, lx: float, ly: float, origen:
 			_dibujar_edificio_banda(e, lx, origen)
 		"prop":
 			_dibujar_prop(str(e["prop"]), e["celda"], int(e["semilla"]), lx, ly, origen)
+		"estatua":
+			_dibujar_estatua(int(e["indice"]), lx, ly, origen)
 
 
 ## Comparador de profundidad dentro de un cubo (se reutiliza cada frame).
@@ -923,6 +942,10 @@ func _tipo_suelo(c: Vector2i) -> String:
 		"Pantano":
 			return "pantano"
 		"Pavimento", "Pavimento de ciudad", "Ciudad":
+			return "pavimento"
+		"Estatua":
+			# La fuente monumental se alza sobre el pavimento de la plaza; su
+			# propio dibujo (entidad) cubre el rombo.
 			return "pavimento"
 		"Playa":
 			return "playa"
@@ -1174,7 +1197,7 @@ func _color_flor(semilla: int) -> Color:
 ## Nunca se pinta sobre casas, agua, rocas, árboles, setos, puentes ni acantilados.
 func _dibujar_decoracion(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
 	var tipo := str(Mapas.tipo_en(c)["nombre"])
-	if tipo in ["Agua", "Casa", "Roca", "Árbol", "Seto", "Acantilado", "Puente"]:
+	if tipo in ["Agua", "Casa", "Roca", "Árbol", "Seto", "Acantilado", "Puente", "Estatua"]:
 		return
 	var h := _hash_celda(c)
 	# Matas y flores vectoriales que se mecen.
@@ -1525,18 +1548,23 @@ func _dibujar_casa(centro: Vector2, lx: float, ly: float) -> void:
 # =====================================================================
 
 # Paletas de fachada y tejado: se eligen de forma determinista por edificio.
+# Muros claros de piedra/yeso y tejados azul-verdosos, como la referencia de
+# Astrub (captura02): teja azulada sobre muro encalado.
 const PALETA_MUROS := [
-	Color(0.87, 0.79, 0.63),
-	Color(0.82, 0.68, 0.52),
-	Color(0.76, 0.66, 0.6),
-	Color(0.9, 0.86, 0.74),
+	Color(0.88, 0.84, 0.74),
+	Color(0.84, 0.77, 0.65),
+	Color(0.8, 0.78, 0.72),
+	Color(0.91, 0.87, 0.78),
 ]
 const PALETA_TEJADOS := [
-	Color(0.63, 0.27, 0.2),
-	Color(0.38, 0.42, 0.5),
-	Color(0.55, 0.36, 0.22),
-	Color(0.42, 0.32, 0.28),
+	Color(0.3, 0.45, 0.52),
+	Color(0.24, 0.4, 0.47),
+	Color(0.33, 0.47, 0.5),
+	Color(0.37, 0.43, 0.52),
 ]
+# Piedra de los detalles (marcos de ventana, escalones, macetas): se aclara u
+# oscurece por edificio para no cantar contra el muro.
+const COLOR_MADERA_PUERTA := Color(0.4, 0.26, 0.16)
 # Altura de una planta en lx (objetivo medido: alero cada 1.6-2.0 lx) y zócalo
 # de piedra con el que arranca el muro. Una planta de 1.8 + zócalo deja la
 # puerta de ~2 lx dentro del muro de la planta baja.
@@ -1779,9 +1807,27 @@ func _punto_alto(u: float, v: float, h: float, lx: float, ly: float, origen: Vec
 	return _proyectar(u, v, lx, ly, origen) - Vector2(0.0, h)
 
 
-## Superficie del tejado sobre una celda: faldón con filas de tejas y contorno.
-## Se pinta en franjas a lo largo del eje de pendiente: con celdas grandes, el
-## desnivel de una celda entera pliega el quad y la triangulación falla.
+## Punto de la superficie del tejado sobre una celda: `ta` recorre el ancho de
+## la celda (eje paralelo a la cumbrera) y `tp` la pendiente (0 alero, 1 hacia la
+## cumbrera). Centraliza la parametrización para relleno, tejas y remates.
+func _punto_tejado(
+		ed: Dictionary, c: Vector2i, ta: float, tp: float, lx: float, ly: float, origen: Vector2
+) -> Vector2:
+	var u := float(c.x)
+	var v := float(c.y)
+	if bool(ed["cumbrera_x"]):
+		u += ta
+		v += tp
+	else:
+		u += tp
+		v += ta
+	return _punto_alto(u, v, _altura_tejado(ed, u, v, lx), lx, ly, origen)
+
+
+## Superficie del tejado sobre una celda: faldón con filas de tejas, juntas
+## alternas, cumbrera con tejas de caballete, alero y contorno. Se pinta en
+## franjas a lo largo del eje de pendiente: con celdas grandes, el desnivel de
+## una celda entera pliega el quad y la triangulación falla.
 func _dibujar_tejado_celda(
 		ed: Dictionary, c: Vector2i, alfa: float, lx: float, ly: float, origen: Vector2
 ) -> void:
@@ -1798,67 +1844,108 @@ func _dibujar_tejado_celda(
 	else:
 		medio = (float(minimo.x) + float(maximo.x + 1)) * 0.5
 		pos = float(c.x) + 0.5
-	var color := base.lightened(0.12) if pos >= medio else base.darkened(0.12)
+	var frontal := pos >= medio
+	var color := base.lightened(0.1) if frontal else base.darkened(0.2)
 	color.a = alfa
 	var alto_tejado := float(ed["tejado"]) * lx
 	var segmentos := maxi(1, ceili(alto_tejado / maxf(1.0, ly * 0.75)))
 	for i in segmentos:
 		var ta := float(i) / float(segmentos)
 		var tb := float(i + 1) / float(segmentos)
-		if cumbrera_x:
-			var va := float(c.y) + ta
-			var vb := float(c.y) + tb
-			var ha := _altura_tejado(ed, float(c.x), va, lx)
-			var hb := _altura_tejado(ed, float(c.x), vb, lx)
-			# Quad en abanico (como draw_primitive): con quads casi planos la
-			# triangulación de draw_colored_polygon falla y aquí no hace falta.
-			_sopa_quad(
-				_punto_alto(float(c.x), va, ha, lx, ly, origen),
-				_punto_alto(float(c.x + 1), va, ha, lx, ly, origen),
-				_punto_alto(float(c.x + 1), vb, hb, lx, ly, origen),
-				_punto_alto(float(c.x), vb, hb, lx, ly, origen),
-				color
+		# Se oscurece hacia el alero: el faldón gana volumen aunque sea plano.
+		var tramo := color.lerp(base.darkened(0.35), (1.0 - (ta + tb) * 0.5) * 0.4)
+		tramo.a = alfa
+		_sopa_quad(
+			_punto_tejado(ed, c, 0.0, ta, lx, ly, origen),
+			_punto_tejado(ed, c, 1.0, ta, lx, ly, origen),
+			_punto_tejado(ed, c, 1.0, tb, lx, ly, origen),
+			_punto_tejado(ed, c, 0.0, tb, lx, ly, origen),
+			tramo
+		)
+	# Sombra bajo el alero: la última franja del faldón se oscurece.
+	var sombra_faldon := Color(0.05, 0.08, 0.1, alfa * 0.22)
+	_sopa_quad(
+		_punto_tejado(ed, c, 0.0, 0.0, lx, ly, origen),
+		_punto_tejado(ed, c, 1.0, 0.0, lx, ly, origen),
+		_punto_tejado(ed, c, 1.0, 0.14, lx, ly, origen),
+		_punto_tejado(ed, c, 0.0, 0.14, lx, ly, origen),
+		sombra_faldon
+	)
+	# Filas de tejas visibles: borde oscuro, brillo encima y juntas alternas que
+	# se leen como tejas superpuestas a cualquier zoom.
+	var ancho_junta := maxf(1.0, lx * 0.012)
+	var filas := 3
+	for fila in filas:
+		var tf := (float(fila) + 1.0) / float(filas + 1)
+		var oscuro := base.darkened(0.42)
+		oscuro.a = alfa * 0.5
+		var brillo := base.lightened(0.28)
+		brillo.a = alfa * 0.32
+		var p0 := _punto_tejado(ed, c, 0.0, tf, lx, ly, origen)
+		var p1 := _punto_tejado(ed, c, 1.0, tf, lx, ly, origen)
+		_sopa_linea(p0, p1, oscuro, ancho_junta)
+		_sopa_linea(p0 - Vector2(0, lx * 0.016), p1 - Vector2(0, lx * 0.016), brillo, ancho_junta)
+		var desfase := 0.5 if fila % 2 == 1 else 0.0
+		for k in 3:
+			var tc := (float(k) + 0.5 + desfase) / 3.0
+			if tc >= 1.0:
+				continue
+			_sopa_linea(
+				_punto_tejado(ed, c, tc, tf, lx, ly, origen),
+				_punto_tejado(ed, c, tc, minf(1.0, tf + 0.22), lx, ly, origen),
+				oscuro, ancho_junta
 			)
-		else:
-			var ua := float(c.x) + ta
-			var ub := float(c.x) + tb
-			var ha := _altura_tejado(ed, ua, float(c.y), lx)
-			var hb := _altura_tejado(ed, ub, float(c.y), lx)
-			_sopa_quad(
-				_punto_alto(ua, float(c.y), ha, lx, ly, origen),
-				_punto_alto(ua, float(c.y + 1), ha, lx, ly, origen),
-				_punto_alto(ub, float(c.y + 1), hb, lx, ly, origen),
-				_punto_alto(ub, float(c.y), hb, lx, ly, origen),
-				color
+	# Cumbrera: si el caballete cruza esta celda, remate claro, sombra debajo y
+	# tejas de caballete.
+	var t_cresta := -1.0
+	if cumbrera_x and medio >= float(c.y) and medio <= float(c.y + 1):
+		t_cresta = medio - float(c.y)
+	elif not cumbrera_x and medio >= float(c.x) and medio <= float(c.x + 1):
+		t_cresta = medio - float(c.x)
+	if t_cresta >= 0.0:
+		var clara := base.lightened(0.32)
+		clara.a = alfa
+		var sombra := base.darkened(0.4)
+		sombra.a = alfa * 0.5
+		var a := _punto_tejado(ed, c, 0.0, t_cresta, lx, ly, origen)
+		var b := _punto_tejado(ed, c, 1.0, t_cresta, lx, ly, origen)
+		_sopa_linea(a, b, clara, maxf(2.0, lx * 0.05))
+		_sopa_linea(
+			a + Vector2(0, lx * 0.045), b + Vector2(0, lx * 0.045),
+			sombra, maxf(1.0, lx * 0.02)
+		)
+		for k in 3:
+			var t := (float(k) + 0.5) / 3.0
+			var pm := _punto_tejado(ed, c, t, t_cresta, lx, ly, origen)
+			_sopa_linea(
+				pm + Vector2(-lx * 0.028, lx * 0.012),
+				pm + Vector2(lx * 0.028, lx * 0.012),
+				clara, maxf(1.0, lx * 0.02)
 			)
-	# Filas de tejas: líneas paralelas a la cumbrera.
-	var color_teja := base.darkened(0.35)
-	color_teja.a = alfa * 0.5
-	var tejas := PackedVector2Array()
-	for t in [0.34, 0.67]:
-		if cumbrera_x:
-			var v: float = float(c.y) + float(t)
-			var hv := _altura_tejado(ed, float(c.x), v, lx)
-			tejas.append(_punto_alto(float(c.x), v, hv, lx, ly, origen))
-			tejas.append(_punto_alto(float(c.x + 1), v, hv, lx, ly, origen))
-		else:
-			var u: float = float(c.x) + float(t)
-			var hu := _altura_tejado(ed, u, float(c.y), lx)
-			tejas.append(_punto_alto(u, float(c.y), hu, lx, ly, origen))
-			tejas.append(_punto_alto(u, float(c.y + 1), hu, lx, ly, origen))
-	var ancho_teja := maxf(1.0, lx * 0.02)
-	for i in range(0, tejas.size(), 2):
-		_sopa_linea(tejas[i], tejas[i + 1], color_teja, ancho_teja)
-	# Contorno de la celda: es una polilínea, puede plegarse sin problema.
-	var p00 := _punto_alto(float(c.x), float(c.y), _altura_tejado(ed, float(c.x), float(c.y), lx), lx, ly, origen)
-	var p10 := _punto_alto(float(c.x + 1), float(c.y), _altura_tejado(ed, float(c.x + 1), float(c.y), lx), lx, ly, origen)
-	var p11 := _punto_alto(float(c.x + 1), float(c.y + 1), _altura_tejado(ed, float(c.x + 1), float(c.y + 1), lx), lx, ly, origen)
-	var p01 := _punto_alto(float(c.x), float(c.y + 1), _altura_tejado(ed, float(c.x), float(c.y + 1), lx), lx, ly, origen)
-	var borde := base.darkened(0.45)
-	borde.a = alfa * 0.55
-	var contorno := PackedVector2Array([p00, p10, p11, p01, p00])
-	for i in 4:
-		_sopa_linea(contorno[i], contorno[i + 1], borde, 1.0)
+	# Alero: remate volado en el borde del faldón que mira al espectador y su
+	# sombra sobre el muro.
+	var alero := base.lightened(0.18)
+	alero.a = alfa
+	var sombra_alero := Color(0.05, 0.08, 0.1, alfa * 0.35)
+	if (cumbrera_x and c.y == maximo.y) or (not cumbrera_x and c.x == maximo.x):
+		var aa := _punto_tejado(ed, c, 0.0, 1.0, lx, ly, origen)
+		var bb := _punto_tejado(ed, c, 1.0, 1.0, lx, ly, origen)
+		_sopa_linea(aa, bb, alero, maxf(2.0, lx * 0.04))
+		_sopa_linea(
+			aa + Vector2(0, lx * 0.05), bb + Vector2(0, lx * 0.05),
+			sombra_alero, maxf(1.0, lx * 0.05)
+		)
+	# Contorno del faldón: perfila las aristas para separar celdas vecinas.
+	var borde := base.darkened(0.5)
+	borde.a = alfa * 0.45
+	var p00 := _punto_tejado(ed, c, 0.0, 0.0, lx, ly, origen)
+	var p10 := _punto_tejado(ed, c, 1.0, 0.0, lx, ly, origen)
+	var p11 := _punto_tejado(ed, c, 1.0, 1.0, lx, ly, origen)
+	var p01 := _punto_tejado(ed, c, 0.0, 1.0, lx, ly, origen)
+	_sopa_linea(p00, p10, borde, 1.0)
+	_sopa_linea(p10, p11, borde, 1.0)
+	_sopa_linea(p11, p01, borde, 1.0)
+	_sopa_linea(p01, p00, borde, 1.0)
 
 
 ## Muros exteriores de una celda: las dos caras que miran al espectador (+x y
@@ -1873,8 +1960,8 @@ func _dibujar_muros_celda(
 		_dibujar_cara_edificio(ed, c, Vector2i.DOWN, alfa, lx, ly, origen)
 
 
-## Una cara exterior del edificio: pared hasta el tejado, zócalo, alero,
-## ventanas por planta y puerta en la celda elegida.
+## Una cara exterior del edificio: pared hasta el tejado con sillería sutil,
+## zócalo, alero con sombra, ventanas por planta y puerta en la celda elegida.
 func _dibujar_cara_edificio(
 		ed: Dictionary, c: Vector2i, dir: Vector2i, alfa: float,
 		lx: float, ly: float, origen: Vector2
@@ -1899,29 +1986,36 @@ func _dibujar_cara_edificio(
 	var color := base.lightened(0.06) if dir == Vector2i.RIGHT else base.darkened(0.1)
 	color.a = alfa
 	_sopa_poligono(pared, color)
-	# Zócalo de piedra en la base.
+	# Sillería: bloques irregulares de piedra recortados al perfil del tejado.
+	_sopa_silleria(a_pie, b_pie, perfil, alfa, lx, int(ed["semilla"]) + c.x * 31 + c.y * 17)
+	# Zócalo de piedra en la base, con remate claro.
 	var alto_zocalo := lx * 0.2
 	_sopa_quad(
 		a_pie, b_pie,
 		b_pie - Vector2(0, alto_zocalo), a_pie - Vector2(0, alto_zocalo),
 		Color(0.44, 0.42, 0.4, alfa)
 	)
-	# Alero: remate oscuro que vuela sobre la pared en el borde superior.
+	_sopa_linea(
+		a_pie - Vector2(0, alto_zocalo), b_pie - Vector2(0, alto_zocalo),
+		Color(0.62, 0.6, 0.56, alfa), maxf(1.0, lx * 0.015)
+	)
+	# Alero: remate oscuro que vuela sobre la pared en el borde superior y su
+	# sombra proyectada hacia abajo.
 	var color_alero: Color = ed["color_tejado"]
 	color_alero = color_alero.darkened(0.35)
 	color_alero.a = alfa
 	var ancho_alero := maxf(2.0, lx * 0.05)
+	var sombra_alero := Color(0.08, 0.1, 0.12, alfa * 0.22)
 	for i in range(perfil.size() - 1):
-		_sopa_linea(
-			a_pie.lerp(b_pie, perfil[i].x) - Vector2(0, perfil[i].y),
-			a_pie.lerp(b_pie, perfil[i + 1].x) - Vector2(0, perfil[i + 1].y),
-			color_alero, ancho_alero
-		)
-	# Fachada: una ventana por planta (0.35 lx de ancho × 0.62 de alto) y una
-	# puerta de 0.47 lx de ancho que sube casi hasta el alero de la planta baja
-	# (1.9-2.1 lx de alto), dentro de los objetivos medidos.
+		var p0 := a_pie.lerp(b_pie, perfil[i].x) - Vector2(0, perfil[i].y)
+		var p1 := a_pie.lerp(b_pie, perfil[i + 1].x) - Vector2(0, perfil[i + 1].y)
+		_sopa_linea(p0, p1, color_alero, ancho_alero)
+		_sopa_quad(p0, p1, p1 + Vector2(0, lx * 0.1), p0 + Vector2(0, lx * 0.1), sombra_alero)
+	# Fachada: ventana por planta (con marco, cruz y postigos) y, en la celda de
+	# la puerta, una puerta de madera con marco, pomo, escalón y cartel.
 	var es_puerta: bool = c == ed["puerta"] and dir == Vector2i.DOWN
 	var plantas := int(ed["plantas"])
+	var semilla := int(ed["semilla"]) + c.x * 53 + c.y * 97 + (1 if dir == Vector2i.RIGHT else 0)
 	for planta in plantas:
 		var z0 := lx * (0.35 + float(planta) * ALTURA_PLANTA)
 		if planta == 0 and es_puerta:
@@ -1929,12 +2023,99 @@ func _dibujar_cara_edificio(
 			# solaparse con el dintel.
 			var alto_puerta: float = minf(2.1, float(ed["muro"]) - 0.2) * lx
 			_detalle_fachada(
-				a_pie, b_pie, 0.08, 0.92, 0.0, alto_puerta, Color(0.32, 0.22, 0.16, alfa), true
+				a_pie, b_pie, 0.08, 0.92, 0.0, alto_puerta,
+				COLOR_MADERA_PUERTA * Color(1, 1, 1, alfa), true, lx * 0.02, semilla
 			)
+			# Escalón de piedra delante de la puerta.
+			var umbral := Color(0.66, 0.64, 0.58, alfa)
+			_sopa_quad(
+				a_pie.lerp(b_pie, 0.06), a_pie.lerp(b_pie, 0.94),
+				a_pie.lerp(b_pie, 0.94) + Vector2(0, lx * 0.06),
+				a_pie.lerp(b_pie, 0.06) + Vector2(0, lx * 0.06),
+				umbral
+			)
+			if semilla % 3 == 0:
+				_detalle_cartel(
+					a_pie, b_pie,
+					minf(float(ed["muro"]) - lx * 0.18, z0 + alto_puerta + lx * 0.3),
+					alfa, lx, semilla
+				)
 			continue
 		_detalle_fachada(
-			a_pie, b_pie, 0.185, 0.815, z0, z0 + lx * 0.62, Color(0.2, 0.24, 0.3, alfa), false
+			a_pie, b_pie, 0.27, 0.73, z0, z0 + lx * 0.6,
+			Color(0.2, 0.24, 0.3, alfa), false, lx * 0.02, semilla + planta * 131
 		)
+		if planta == 0 and semilla % 4 == 0:
+			# Maceta con flores al pie del muro, bajo la ventana.
+			_detalle_maceta_muro(a_pie, b_pie, 0.5, alfa, lx, semilla)
+
+
+## Altura del borde superior de la cara en la coordenada t: interpolación
+## lineal del perfil (que ya viene ordenado por t).
+func _altura_perfil(perfil: Array, t: float) -> float:
+	if perfil.is_empty():
+		return 0.0
+	for i in range(perfil.size() - 1):
+		var a: Vector2 = perfil[i]
+		var b: Vector2 = perfil[i + 1]
+		if t <= b.x:
+			var tramo := b.x - a.x
+			if tramo <= 0.0001:
+				return maxf(a.y, b.y)
+			return lerpf(a.y, b.y, clampf((t - a.x) / tramo, 0.0, 1.0))
+	return float(perfil[perfil.size() - 1].y)
+
+
+## Hiladas de sillería sobre una cara: juntas horizontales irregulares, juntas
+## verticales alternas y algún bloque iluminado. Todo se recorta al perfil del
+## tejado, así que nunca se sale del muro. Coste acotado (≈ 15-20 hiladas) y va
+## dentro de la sopa cacheada por banda.
+func _sopa_silleria(
+		a_pie: Vector2, b_pie: Vector2, perfil: Array, alfa: float, lx: float, semilla: int
+) -> void:
+	var alto_fila := lx * 0.36
+	var maxh := 0.0
+	for m in perfil:
+		maxh = maxf(maxh, float(m.y))
+	if maxh <= 0.0:
+		return
+	var junta := Color(0.24, 0.21, 0.18, alfa * 0.16)
+	var luz := Color(1.0, 0.98, 0.92, alfa * 0.07)
+	var z := lx * 0.24 + alto_fila
+	var fila := 0
+	while z < maxh:
+		var h := (semilla + fila * 7919) & 0x7fffffff
+		var t0 := 0.04 + float(h % 18) / 100.0
+		var t1 := 0.96 - float((h >> 5) % 18) / 100.0
+		var h0 := _altura_perfil(perfil, t0)
+		var h1 := _altura_perfil(perfil, t1)
+		if t1 > t0 and minf(h0, h1) > z:
+			_sopa_linea(
+				a_pie.lerp(b_pie, t0) - Vector2(0, z),
+				a_pie.lerp(b_pie, t1) - Vector2(0, z),
+				junta, 1.0
+			)
+		# Junta vertical entre dos bloques de la hilada (alterna por fila).
+		var tv := lerpf(t0, t1, 0.32 + 0.36 * float(fila % 2))
+		if _altura_perfil(perfil, tv) > z + alto_fila:
+			_sopa_linea(
+				a_pie.lerp(b_pie, tv) - Vector2(0, z),
+				a_pie.lerp(b_pie, tv) - Vector2(0, z + alto_fila),
+				junta, 1.0
+			)
+		# Bloque iluminado ocasional: relieve sin cargar de geometría.
+		if h % 7 == 0:
+			var zz := z + alto_fila * 0.15
+			if minf(h0, h1) > zz + alto_fila * 0.7:
+				_sopa_quad(
+					a_pie.lerp(b_pie, t0) - Vector2(0, zz),
+					a_pie.lerp(b_pie, t1) - Vector2(0, zz),
+					a_pie.lerp(b_pie, t1) - Vector2(0, zz + alto_fila * 0.7),
+					a_pie.lerp(b_pie, t0) - Vector2(0, zz + alto_fila * 0.7),
+					luz
+				)
+		z += alto_fila
+		fila += 1
 
 
 ## Muestras (t, altura) del borde superior de una cara: extremos y, si la
@@ -1963,39 +2144,156 @@ func _perfil_cara(ed: Dictionary, c: Vector2i, dir: Vector2i, lx: float) -> Arra
 
 
 ## Rectángulo de fachada (ventana o puerta) en coordenadas de la cara: u a lo
-## largo del borde inferior y z de altura sobre el suelo. Barato a propósito:
-## relleno y una sola línea de remate (las fachadas se repiten por todo el mapa).
+## largo del borde inferior y z de altura sobre el suelo. La ventana lleva
+## marco de piedra, cruz y postigos; la puerta, marco, tablas, travesaños, pomo
+## y aldaba. Todo va a la sopa: las fachadas se repiten por todo el mapa.
 func _detalle_fachada(
 		a_pie: Vector2, b_pie: Vector2, u0: float, u1: float,
-		z0: float, z1: float, color: Color, puerta: bool
+		z0: float, z1: float, color: Color, puerta: bool, grosor: float, semilla: int
 ) -> void:
 	var p00 := a_pie.lerp(b_pie, u0) - Vector2(0, z0)
 	var p10 := a_pie.lerp(b_pie, u1) - Vector2(0, z0)
 	var p11 := a_pie.lerp(b_pie, u1) - Vector2(0, z1)
 	var p01 := a_pie.lerp(b_pie, u0) - Vector2(0, z1)
 	_sopa_quad(p00, p10, p11, p01, color)
-	# Remate claro: alféizar en las ventanas, dintel en la puerta.
-	var marco := Color(0.95, 0.9, 0.8, color.a * 0.8)
-	var fino := maxf(1.0, p00.distance_to(p10) * 0.02)
+	var fino := maxf(1.0, grosor)
 	if puerta:
-		# Dintel, jambas, dos travesaños, junta central y pomo: una puerta
-		# legible ahora que mide ~2 lx de alto.
-		_sopa_linea(p01, p11, marco, fino * 2.0)
-		_sopa_linea(p00, p01, marco.darkened(0.15), fino)
-		_sopa_linea(p10, p11, marco.darkened(0.15), fino)
-		_sopa_linea(p00.lerp(p01, 0.32), p10.lerp(p11, 0.32), marco.darkened(0.3), fino)
-		_sopa_linea(p00.lerp(p01, 0.7), p10.lerp(p11, 0.7), marco.darkened(0.3), fino)
+		var marco := Color(0.93, 0.88, 0.78, color.a)
+		var hierro := Color(0.24, 0.2, 0.16, color.a)
+		# Marco de piedra: dintel grueso y jambas.
+		_sopa_linea(p01, p11, marco, fino * 2.6)
+		_sopa_linea(p00, p01, marco.darkened(0.16), fino * 1.8)
+		_sopa_linea(p10, p11, marco.darkened(0.16), fino * 1.8)
+		# Tablas verticales de la hoja.
+		for k in 4:
+			var t := 0.2 + 0.2 * float(k)
+			_sopa_linea(p00.lerp(p10, t), p01.lerp(p11, t), color.darkened(0.25), fino * 0.8)
+		# Travesaños y junta central.
+		_sopa_linea(p00.lerp(p01, 0.32), p10.lerp(p11, 0.32), color.darkened(0.35), fino)
+		_sopa_linea(p00.lerp(p01, 0.7), p10.lerp(p11, 0.7), color.darkened(0.35), fino)
 		var medio := p00.lerp(p10, 0.5)
-		_sopa_linea(medio, medio + (p01.lerp(p11, 0.5) - medio), marco.darkened(0.35), fino)
-		var pomo := medio.lerp(p01.lerp(p11, 0.5), 0.55)
+		_sopa_linea(medio, medio + (p01.lerp(p11, 0.5) - medio), color.darkened(0.4), fino)
+		# Aldaba y pomo dorado.
+		var alto_hoja := p01.lerp(p11, 0.5) - medio
+		var pomo := medio + alto_hoja * 0.55
 		_sopa_quad(
-			pomo, pomo + Vector2(fino * 1.4, 0),
-			pomo + Vector2(fino * 1.4, -fino * 1.4), pomo + Vector2(0, -fino * 1.4),
-			Color(0.92, 0.84, 0.5, color.a)
+			pomo, pomo + Vector2(fino * 1.6, 0),
+			pomo + Vector2(fino * 1.6, -fino * 1.6), pomo + Vector2(0, -fino * 1.6),
+			Color(0.94, 0.82, 0.42, color.a)
+		)
+		var aldaba := medio + alto_hoja * 0.78
+		_sopa_linea(aldaba, aldaba + Vector2(-fino * 2.4, 0), hierro, fino)
+		return
+	# --- Ventana: cristal, reflejo, marco de piedra, cruz y postigos ---
+	var reflejo := color.lightened(0.25)
+	reflejo.a = color.a * 0.5
+	_sopa_quad(p00.lerp(p01, 0.55), p10.lerp(p11, 0.55), p11, p01, reflejo)
+	var marco := Color(0.95, 0.91, 0.82, color.a)
+	_sopa_linea(p00, p10, marco, fino)
+	_sopa_linea(p01, p11, marco.darkened(0.1), fino)
+	_sopa_linea(p00, p01, marco.darkened(0.16), fino * 0.8)
+	_sopa_linea(p10, p11, marco.darkened(0.16), fino * 0.8)
+	# Cruz: parteluz y travesaño.
+	_sopa_linea(p00.lerp(p10, 0.5), p01.lerp(p11, 0.5), marco, fino * 0.9)
+	_sopa_linea(p00.lerp(p01, 0.5), p10.lerp(p11, 0.5), marco, fino * 0.9)
+	# Postigos de madera a ambos lados, con dos tablillas.
+	var borde := (b_pie - a_pie).normalized()
+	var ancho_postigo := p00.distance_to(p10) * 0.24
+	var madera := Color(0.38, 0.27, 0.18, color.a)
+	for signo in [-1.0, 1.0]:
+		var q0 := p00 if signo < 0.0 else p10
+		var q1 := p01 if signo < 0.0 else p11
+		var d: Vector2 = borde * ancho_postigo * float(signo)
+		_sopa_quad(q0, q0 + d, q1 + d, q1, madera)
+		_sopa_linea(q0.lerp(q1, 0.3) + d, q0.lerp(q1, 0.3), madera.darkened(0.3), fino * 0.7)
+		_sopa_linea(q0.lerp(q1, 0.7) + d, q0.lerp(q1, 0.7), madera.darkened(0.3), fino * 0.7)
+	# Alféizar volado.
+	_sopa_linea(
+		p00 - borde * ancho_postigo * 0.5 + Vector2(0, fino),
+		p10 + borde * ancho_postigo * 0.5 + Vector2(0, fino),
+		marco.lightened(0.04), fino * 1.3
+	)
+
+
+## Cartel de taberna colgado en la fachada: soporte de hierro, tablilla de
+## madera y emblema dorado.
+func _detalle_cartel(
+		a_pie: Vector2, b_pie: Vector2, z: float, alfa: float, lx: float, semilla: int
+) -> void:
+	var ancho := lx * 0.3
+	var alto := lx * 0.22
+	var centro := a_pie.lerp(b_pie, 0.62) - Vector2(0, z)
+	var soporte := Color(0.25, 0.23, 0.22, alfa)
+	_sopa_linea(
+		centro + Vector2(-ancho * 0.5, 0), centro + Vector2(ancho * 0.5, 0),
+		soporte, maxf(1.0, lx * 0.02)
+	)
+	_sopa_linea(
+		centro, centro + Vector2(0, -alto * 0.9), soporte, maxf(1.0, lx * 0.02)
+	)
+	var tablilla := Color(0.5, 0.34, 0.2, alfa)
+	_sopa_quad(
+		centro + Vector2(-ancho * 0.45, 0),
+		centro + Vector2(ancho * 0.45, 0),
+		centro + Vector2(ancho * 0.45, alto),
+		centro + Vector2(-ancho * 0.45, alto),
+		tablilla
+	)
+	_sopa_linea(
+		centro + Vector2(-ancho * 0.45, 0), centro + Vector2(ancho * 0.45, 0),
+		tablilla.darkened(0.35), maxf(1.0, lx * 0.015)
+	)
+	# Emblema: copa dorada que varia de forma con la semilla del edificio.
+	var emblema := centro + Vector2(0, alto * 0.5)
+	var dorado := Color(0.9, 0.78, 0.4, alfa)
+	if semilla % 2 == 0:
+		_sopa_quad(
+			emblema + Vector2(-ancho * 0.16, alto * 0.2),
+			emblema + Vector2(ancho * 0.16, alto * 0.2),
+			emblema + Vector2(ancho * 0.08, -alto * 0.2),
+			emblema + Vector2(-ancho * 0.08, -alto * 0.2),
+			dorado
 		)
 	else:
-		_sopa_linea(p00, p10, marco, fino)
-		_sopa_linea(p00.lerp(p01, 0.5), p10.lerp(p11, 0.5), marco, fino)
+		_sopa_linea(emblema + Vector2(-ancho * 0.14, 0), emblema + Vector2(ancho * 0.14, 0), dorado, maxf(1.0, lx * 0.025))
+		_sopa_linea(emblema + Vector2(0, -alto * 0.2), emblema + Vector2(0, alto * 0.2), dorado, maxf(1.0, lx * 0.025))
+
+
+## Maceta con flores al pie del muro: adorno pequeño de fachada.
+func _detalle_maceta_muro(
+		a_pie: Vector2, b_pie: Vector2, u: float, alfa: float, lx: float, semilla: int
+) -> void:
+	var base := a_pie.lerp(b_pie, u)
+	var ancho := lx * 0.16
+	var alto := lx * 0.2
+	var maceta := PackedVector2Array([
+		base + Vector2(-ancho * 0.5, 0),
+		base + Vector2(ancho * 0.5, 0),
+		base + Vector2(ancho * 0.36, -alto),
+		base + Vector2(-ancho * 0.36, -alto),
+	])
+	_sopa_poligono(maceta, Color(0.64, 0.35, 0.2, alfa))
+	_sopa_linea(
+		base + Vector2(-ancho * 0.46, -alto * 0.85),
+		base + Vector2(ancho * 0.46, -alto * 0.85),
+		Color(0.74, 0.44, 0.26, alfa), maxf(1.0, lx * 0.015)
+	)
+	var cima := base - Vector2(0, alto)
+	for k in 3:
+		var d := Vector2((float(k) - 1.0) * ancho * 0.3, -float(k % 2) * lx * 0.05)
+		_sopa_linea(
+			cima, cima + d + Vector2(0, -lx * 0.08),
+			Color(0.3, 0.5, 0.25, alfa), maxf(1.0, lx * 0.012)
+		)
+		var flor := _color_flor(semilla + k * 7)
+		flor.a = alfa
+		_sopa_quad(
+			cima + d + Vector2(-lx * 0.025, -lx * 0.1),
+			cima + d + Vector2(lx * 0.025, -lx * 0.1),
+			cima + d + Vector2(lx * 0.025, -lx * 0.15),
+			cima + d + Vector2(-lx * 0.025, -lx * 0.15),
+			flor
+		)
 
 
 ## Chimenea de ladrillo sobre la celda elegida: prisma con dos caras y tapa.
@@ -2034,6 +2332,30 @@ func _dibujar_chimenea(
 		base + Vector2(-ancho * 0.5, -alto),
 		color_tapa
 	)
+	# Boca oscura y remate claro de la cornisa: la chimenea se lee mejor.
+	_sopa_quad(
+		base + Vector2(0, -ancho * 0.16 - alto),
+		base + Vector2(ancho * 0.32, -alto),
+		base + Vector2(0, ancho * 0.16 - alto),
+		base + Vector2(-ancho * 0.32, -alto),
+		Color(0.12, 0.1, 0.1, alfa)
+	)
+	_sopa_linea(
+		base + Vector2(-ancho * 0.5, -alto * 0.86), base + Vector2(0, ancho * 0.25 - alto * 0.86),
+		Color(0.7, 0.47, 0.38, alfa), maxf(1.0, lx * 0.018)
+	)
+	# Hiladas de ladrillo en las dos caras.
+	for t in [0.3, 0.6]:
+		_sopa_linea(
+			base + Vector2(ancho * 0.5, -alto * t),
+			base + Vector2(0, ancho * 0.25 - alto * t),
+			color_oscuro.darkened(0.2), maxf(1.0, lx * 0.012)
+		)
+		_sopa_linea(
+			base + Vector2(0, ancho * 0.25 - alto * t),
+			base + Vector2(-ancho * 0.5, -alto * t),
+			color_oscuro.darkened(0.2), maxf(1.0, lx * 0.012)
+		)
 
 
 ## Alfa del edificio: si el jugador queda dentro de la caja proyectada del
@@ -2070,6 +2392,341 @@ func _caja_edificio(ed: Dictionary, lx: float, ly: float, origen: Vector2) -> Re
 
 
 # =====================================================================
+# Estatuas-fuente monumentales (celdas "Estatua")
+# =====================================================================
+
+## Altura de la estatua en múltiplos de la altura del personaje (~4,5): se
+## convierte a lx con ESCALA_JUGADOR para que acompañe al resto del arte.
+const ESTATUA_ALTURA_PERSONAJES := 4.5
+
+
+## Agrupa las celdas "Estatua" contiguas (4 direcciones) y precalcula lo
+## estático de cada fuente: huella, centro, semilla y banda de profundidad.
+## Se ejecuta una sola vez (el mapa no cambia).
+func _asegurar_estatuas() -> void:
+	if _estatuas_listas:
+		return
+	_estatuas_listas = true
+	var visitadas := {}
+	for y in Mapas.ALTO:
+		for x in Mapas.ANCHO:
+			var inicio := Vector2i(x, y)
+			if visitadas.has(inicio) or str(Mapas.tipo_en(inicio)["nombre"]) != "Estatua":
+				continue
+			var grupo: Array = []
+			var cola: Array = [inicio]
+			visitadas[inicio] = true
+			while not cola.is_empty():
+				var c: Vector2i = cola.pop_front()
+				grupo.append(c)
+				for d in [Vector2i.LEFT, Vector2i.RIGHT, Vector2i.UP, Vector2i.DOWN]:
+					var n: Vector2i = c + d
+					if visitadas.has(n) or not _en_tablero(n):
+						continue
+					if str(Mapas.tipo_en(n)["nombre"]) != "Estatua":
+						continue
+					visitadas[n] = true
+					cola.append(n)
+			if grupo.is_empty():
+				continue
+			var minimo: Vector2i = grupo[0]
+			var maximo: Vector2i = grupo[0]
+			var frontal: Vector2i = grupo[0]
+			var medio := Vector2.ZERO
+			for c in grupo:
+				minimo.x = mini(minimo.x, c.x)
+				minimo.y = mini(minimo.y, c.y)
+				maximo.x = maxi(maximo.x, c.x)
+				maximo.y = maxi(maximo.y, c.y)
+				if c.x + c.y > frontal.x + frontal.y:
+					frontal = c
+				medio += Vector2(c) + Vector2(0.5, 0.5)
+			medio /= float(grupo.size())
+			var prof := maximo.x + maximo.y
+			_estatuas.append({
+				"celdas": grupo,
+				"min": minimo,
+				"max": maximo,
+				"centro": medio,
+				"frontal": frontal,
+				"ancho": float(maximo.x - minimo.x + 1),
+				"fondo": float(maximo.y - minimo.y + 1),
+				"semilla": _hash_celda(minimo),
+				"prof": prof,
+				"alfa": 1.0,
+			})
+			var indice_est := _estatuas.size() - 1
+			for c in grupo:
+				_estatua_de[c] = indice_est
+			if not _estatuas_por_banda.has(prof):
+				_estatuas_por_banda[prof] = []
+			(_estatuas_por_banda[prof] as Array).append({
+				"tipo": "estatua", "indice": indice_est,
+				"celda": frontal, "_d": float(prof) + 1.0,
+			})
+
+
+## Inserta las estatuas visibles en sus cubos de profundidad. Devuelve cuántas.
+func _agregar_estatuas(
+		cubos: Array, b0: int, b1: int, lx: float, ly: float, origen: Vector2
+) -> int:
+	var puestas := 0
+	for b in range(b0, b1 + 1):
+		var lista = _estatuas_por_banda.get(b)
+		if lista == null:
+			continue
+		for datos in lista:
+			var est: Dictionary = _estatuas[int(datos["indice"])]
+			var centro := _proyectar(float(est["centro"].x), float(est["centro"].y), lx, ly, origen)
+			# La estatua es alta: basta con que asome su base o su cima.
+			if (
+				not _visible(centro, lx * 1.5)
+				and not _visible(centro - Vector2(0, lx * 4.0), lx * 2.0)
+			):
+				continue
+			_agregar_datos(cubos, datos)
+			puestas += 1
+	return puestas
+
+
+## Alfa de la estatua: si tapa al jugador (que queda detrás de su banda), baja
+## para no perderlo de vista; la transición es suave para que no parpadee.
+func _alfa_estatua(est: Dictionary, lx: float, ly: float, origen: Vector2) -> float:
+	var objetivo := 1.0
+	var pj := _centro_jugador() + Vector2(0.5, 0.5)
+	if pj.x + pj.y < float(est["prof"]):
+		var centro := _proyectar(float(est["centro"].x), float(est["centro"].y), lx, ly, origen)
+		var alto := ESTATUA_ALTURA_PERSONAJES * ESCALA_JUGADOR * lx
+		var caja := Rect2(centro - Vector2(lx, alto), Vector2(lx * 2.0, alto + ly))
+		if caja.has_point(_proyectar(pj.x, pj.y, lx, ly, origen)):
+			objetivo = 0.35
+	var actual := lerpf(float(est["alfa"]), objetivo, 0.22)
+	est["alfa"] = actual
+	return actual
+
+
+## Fuente-estatua monumental: pileta ancha de piedra con agua animada, pedestal
+## en dos cuerpos y figura central de guardián con ánfora y surtidores. Se dibuja
+## en pie sobre el centro de su huella (2x2 celdas en la plaza) y se anima con
+## _tiempo. El conjunto mide ~4,5 veces la altura del personaje.
+func _dibujar_estatua(indice: int, lx: float, ly: float, origen: Vector2) -> void:
+	if indice < 0 or indice >= _estatuas.size():
+		return
+	var est: Dictionary = _estatuas[indice]
+	var alfa := _alfa_estatua(est, lx, ly, origen)
+	if alfa <= 0.02:
+		return
+	var p := _proyectar(float(est["centro"].x), float(est["centro"].y), lx, ly, origen)
+	var h := lx
+	# La pileta ocupa casi la huella: 2x2 celdas → ~1,9 lx de ancho.
+	var celdas := (float(est["ancho"]) + float(est["fondo"])) * 0.5
+	var rx := h * (0.4 + 0.27 * celdas)
+	var ry := rx * 0.34
+	var piedra := Color(0.71, 0.69, 0.63, alfa)
+	var piedra_luz := Color(0.9, 0.88, 0.8, alfa)
+	var piedra_sombra := Color(0.44, 0.43, 0.4, alfa)
+	var agua := Color(0.21, 0.52, 0.6, alfa)
+	var agua_clara := Color(0.68, 0.93, 0.98, alfa)
+	var fase := float(int(est["semilla"]) % 53) * 0.11
+	# 1) Sombra de contacto bajo la pileta.
+	_elipse(p + Vector2(0, ry * 0.7), rx * 1.06, 0.2, Color(0, 0, 0, 0.2 * alfa))
+	# 2) Pileta: brocal, lámina de agua y ondas concéntricas.
+	_elipse(p, rx, ry / rx, piedra_sombra)
+	_elipse(p + Vector2(0, -ry * 0.12), rx * 0.88, ry * 0.8 / (rx * 0.88), agua)
+	for k in 4:
+		var t := fmod(_tiempo * 0.3 + float(k) / 4.0 + fase, 1.0)
+		var onda := rx * (0.12 + 0.72 * t)
+		_arco_elipse(
+			p + Vector2(0, -ry * 0.08), onda, onda * ry / rx, 0.0, TAU,
+			Color(agua_clara.r, agua_clara.g, agua_clara.b, (1.0 - t) * 0.55 * alfa),
+			maxf(1.0, h * 0.012), 20
+		)
+	# 3) Pedestal en dos cuerpos con cornisa.
+	var pie := p + Vector2(0, -ry * 0.1)
+	_prisma_iso(pie, h * 0.8, h * 0.5, piedra, piedra_sombra, piedra_luz)
+	_prisma_iso(
+		pie - Vector2(0, h * 0.5), h * 0.56, h * 0.4,
+		piedra_luz, piedra, piedra_luz.lightened(0.06)
+	)
+	_prisma_iso(
+		pie - Vector2(0, h * 0.9), h * 0.66, h * 0.12,
+		piedra_luz.lightened(0.05), piedra, piedra_luz
+	)
+	# 4) Brocal frontal de la pileta, por delante del pedestal.
+	_arco_elipse(
+		p + Vector2(0, ry * 0.02), rx, ry, 0.0, PI, piedra_luz, maxf(2.0, h * 0.055), 20
+	)
+	_arco_elipse(
+		p + Vector2(0, -ry * 0.02), rx * 0.9, ry * 0.9, 0.0, PI, piedra_sombra,
+		maxf(1.0, h * 0.018), 20
+	)
+	# 5) Figura central sobre el pedestal.
+	var pf := pie - Vector2(0, h * 1.02)
+	var boca := _figura_estatua(pf, h, piedra, piedra_luz, piedra_sombra, alfa)
+	# 6) Surtidores animados: del ánfora a la pileta y dos chorros del brocal.
+	_chorro_agua(boca, p + Vector2(rx * 0.62, -ry * 0.05), h * 1.15, fase, alfa, lx)
+	_chorro_agua(boca, p + Vector2(-rx * 0.5, -ry * 0.02), h * 0.55, fase + 0.37, alfa, lx)
+	_chorro_agua(
+		p + Vector2(rx * 0.78, -ry * 0.12), p + Vector2(rx * 0.5, -ry * 0.02),
+		h * 0.55, fase + 0.71, alfa, lx
+	)
+	_chorro_agua(
+		p + Vector2(-rx * 0.78, -ry * 0.12), p + Vector2(-rx * 0.5, -ry * 0.02),
+		h * 0.45, fase + 0.19, alfa, lx
+	)
+
+
+## Figura de piedra de la fuente: guardián de las aguas con túnica de pliegues,
+## torso, corona de olas, brazos y ánfora. `pf` es el apoyo (pies) y h = lx la
+## unidad. Devuelve la boca del ánfora, de donde sale el agua.
+func _figura_estatua(
+		pf: Vector2, h: float, piedra: Color, luz: Color, sombra: Color, alfa: float
+) -> Vector2:
+	# Túnica acampanada, mitad iluminada y franja en sombra del costado.
+	draw_colored_polygon(PackedVector2Array([
+		pf + Vector2(-0.42, 0) * h,
+		pf + Vector2(0.42, 0) * h,
+		pf + Vector2(0.3, -1.6) * h,
+		pf + Vector2(0.34, -2.6) * h,
+		pf + Vector2(0.18, -3.0) * h,
+		pf + Vector2(-0.18, -3.0) * h,
+		pf + Vector2(-0.34, -2.6) * h,
+		pf + Vector2(-0.3, -1.6) * h,
+	]), piedra)
+	draw_colored_polygon(PackedVector2Array([
+		pf + Vector2(0.03, 0) * h,
+		pf + Vector2(0.42, 0) * h,
+		pf + Vector2(0.3, -1.6) * h,
+		pf + Vector2(0.34, -2.6) * h,
+		pf + Vector2(0.18, -3.0) * h,
+		pf + Vector2(0.03, -3.0) * h,
+	]), luz)
+	# Costado en sombra: un trazo grueso evita el polígono fino degenerado.
+	draw_line(
+		pf + Vector2(-0.36, -0.05) * h, pf + Vector2(-0.21, -2.95) * h,
+		sombra, maxf(1.5, h * 0.075)
+	)
+	# Pliegues de la túnica.
+	for k in 4:
+		var x := -0.24 + 0.16 * float(k)
+		draw_line(
+			pf + Vector2(x, -0.3) * h, pf + Vector2(x * 1.3, -2.7) * h,
+			sombra, maxf(1.0, h * 0.012)
+		)
+	# Torso con hombros y pecho iluminado.
+	draw_colored_polygon(PackedVector2Array([
+		pf + Vector2(-0.3, -2.85) * h,
+		pf + Vector2(0.3, -2.85) * h,
+		pf + Vector2(0.38, -3.7) * h,
+		pf + Vector2(0.14, -4.15) * h,
+		pf + Vector2(-0.14, -4.15) * h,
+		pf + Vector2(-0.38, -3.7) * h,
+	]), piedra)
+	draw_colored_polygon(PackedVector2Array([
+		pf + Vector2(0.03, -2.85) * h,
+		pf + Vector2(0.3, -2.85) * h,
+		pf + Vector2(0.38, -3.7) * h,
+		pf + Vector2(0.14, -4.15) * h,
+		pf + Vector2(0.03, -4.15) * h,
+	]), luz)
+	# Brazos: derecho en alto con el ánfora, izquierdo sujetando el báculo.
+	draw_line(pf + Vector2(0.32, -3.85) * h, pf + Vector2(0.5, -4.25) * h, luz, maxf(2.0, h * 0.09))
+	draw_line(pf + Vector2(0.5, -4.25) * h, pf + Vector2(0.42, -4.55) * h, piedra, maxf(2.0, h * 0.08))
+	draw_line(pf + Vector2(-0.32, -3.85) * h, pf + Vector2(-0.5, -3.45) * h, sombra, maxf(2.0, h * 0.08))
+	# Báculo rematado en una ola de tres puntas: alarga la silueta.
+	var asta_x := -0.54
+	draw_line(
+		pf + Vector2(asta_x, -2.15) * h, pf + Vector2(asta_x, -4.45) * h,
+		sombra, maxf(2.0, h * 0.045)
+	)
+	for k in 3:
+		draw_line(
+			pf + Vector2(asta_x, -4.4) * h,
+			pf + Vector2(asta_x + (float(k) - 1.0) * 0.1, -4.68 + absf(float(k) - 1.0) * 0.12) * h,
+			luz, maxf(1.5, h * 0.04)
+		)
+	# Cabeza: melena en sombra, rostro iluminado y corona de olas.
+	draw_circle(pf + Vector2(-0.06, -4.5) * h, h * 0.28, sombra)
+	draw_circle(pf + Vector2(0.04, -4.46) * h, h * 0.2, luz)
+	draw_line(pf + Vector2(-0.14, -4.64) * h, pf + Vector2(0.22, -4.58) * h, piedra, maxf(1.0, h * 0.02))
+	for k in 3:
+		var bx := -0.16 + 0.15 * float(k)
+		draw_colored_polygon(PackedVector2Array([
+			pf + Vector2(bx, -4.68) * h,
+			pf + Vector2(bx + 0.065, -4.92) * h,
+			pf + Vector2(bx + 0.13, -4.68) * h,
+		]), luz)
+	# Ánfora inclinada sobre el hombro derecho, separada de la cabeza.
+	var anfora := pf + Vector2(0.42, -4.62) * h
+	draw_circle(anfora, h * 0.17, luz)
+	draw_circle(anfora + Vector2(-h * 0.04, h * 0.03), h * 0.14, piedra)
+	draw_line(
+		anfora + Vector2(h * 0.06, -h * 0.1), anfora + Vector2(h * 0.22, -h * 0.26),
+		luz, maxf(2.0, h * 0.06)
+	)
+	# Broche dorado en el pecho.
+	draw_circle(pf + Vector2(0.03, -3.45) * h, maxf(1.5, h * 0.045), Color(0.92, 0.8, 0.42, alfa))
+	return anfora + Vector2(0.22, -0.26) * h
+
+
+## Chorro de agua parabólico con gotas animadas y salpicadura. `fase` desfasa
+## cada chorro para que no laten al unísono y `alto` controla su arco.
+func _chorro_agua(
+		desde: Vector2, hasta: Vector2, alto: float, fase: float, alfa: float, lx: float
+) -> void:
+	var n := 10
+	var puntos := PackedVector2Array()
+	for i in n + 1:
+		var t := float(i) / float(n)
+		puntos.append(desde.lerp(hasta, t) + Vector2(0, -sin(PI * t) * alto))
+	draw_polyline(puntos, Color(0.74, 0.95, 1.0, alfa * 0.8), maxf(1.0, lx * 0.022))
+	# Gotas que recorren el chorro.
+	for k in 3:
+		var t := fmod(_tiempo * 0.8 + fase + float(k) / 3.0, 1.0)
+		var q := desde.lerp(hasta, t) + Vector2(0, -sin(PI * t) * alto)
+		draw_circle(q, maxf(1.0, lx * 0.024), Color(0.88, 0.98, 1.0, alfa * (0.95 - 0.45 * t)))
+	# Salpicadura: dos anillos que crecen y se apagan.
+	for k in 2:
+		var t := fmod(_tiempo * 0.9 + fase + float(k) * 0.5, 1.0)
+		_arco_elipse(
+			hasta, lx * (0.05 + 0.18 * t), lx * (0.018 + 0.065 * t), 0.0, TAU,
+			Color(0.8, 0.96, 1.0, (1.0 - t) * 0.55 * alfa), maxf(1.0, lx * 0.014), 12
+		)
+
+
+## Prisma isométrico simple (dos caras visibles y tapa) apoyado en `base`.
+func _prisma_iso(
+		base: Vector2, ancho: float, alto: float, frente: Color, lado: Color, tapa: Color
+) -> void:
+	var hx := ancho * 0.5
+	var hy := hx * RELACION_ISO
+	draw_colored_polygon(PackedVector2Array([
+		base + Vector2(0, hy), base + Vector2(hx, 0),
+		base + Vector2(hx, -alto), base + Vector2(0, hy - alto),
+	]), frente)
+	draw_colored_polygon(PackedVector2Array([
+		base + Vector2(-hx, 0), base + Vector2(0, hy),
+		base + Vector2(0, hy - alto), base + Vector2(-hx, -alto),
+	]), lado)
+	draw_colored_polygon(PackedVector2Array([
+		base + Vector2(0, -hy - alto), base + Vector2(hx, -alto),
+		base + Vector2(0, hy - alto), base + Vector2(-hx, -alto),
+	]), tapa)
+
+
+## Arco de elipse (0..TAU para el anillo entero) como polilínea.
+func _arco_elipse(
+		centro: Vector2, rx: float, ry: float, desde: float, hasta: float,
+		color: Color, ancho: float, pasos := 16
+) -> void:
+	var puntos := PackedVector2Array()
+	for i in pasos + 1:
+		var a := lerpf(desde, hasta, float(i) / float(pasos))
+		puntos.append(centro + Vector2(cos(a) * rx, sin(a) * ry))
+	draw_polyline(puntos, color, ancho)
+
+
+# =====================================================================
 # Props decorativos: antorchas, faroles, estandartes, puestos, bancos,
 # barriles, cajones, vallas, macetas y estatuas junto a edificios y plazas
 # (nunca bloquean el paso)
@@ -2077,7 +2734,7 @@ func _caja_edificio(ed: Dictionary, lx: float, ly: float, origen: Vector2) -> Re
 
 # Tope por tipo: acota el coste de dibujo al explorar el mapa entero.
 const PROP_CAP := {
-	"antorcha": 18, "farol": 14, "estandarte": 12, "puesto": 12,
+	"antorcha": 22, "farol": 16, "estandarte": 16, "puesto": 12,
 	"banco": 14, "barril": 18, "cajon": 16,
 	"maceta": 20, "valla": 14, "estatua": 4,
 }
@@ -2101,6 +2758,7 @@ func _asegurar_props() -> void:
 		return
 	_props_listos = true
 	_asegurar_edificios()
+	_asegurar_estatuas()
 	var ocupados := {}
 	var cuenta := {}
 	# Props por sector de streaming: la densidad no crece con el mapa.
@@ -2166,11 +2824,39 @@ func _asegurar_props() -> void:
 				continue
 			_pintar_prop(n, tipo, h, ocupados, cuenta, por_sector)
 			puestos += 1
+	# 1b) Alrededor de cada estatua-fuente: antorchas y estandartes en el borde
+	# de su plaza para que el hito se lea desde lejos. Solo celdas libres y
+	# transitables, y sin apurar los topes globales.
+	for est in _estatuas:
+		var alrededor: Array = []
+		for c in est["celdas"]:
+			for d in [Vector2i.RIGHT, Vector2i.DOWN, Vector2i.LEFT, Vector2i.UP]:
+				var n: Vector2i = c + d
+				if ocupados.has(n) or not _en_tablero(n):
+					continue
+				if Mapas.bloquea(n) or _edificio_de.has(n) or _estatua_de.has(n):
+					continue
+				alrededor.append(n)
+		alrededor.sort_custom(_orden_hash)
+		var colocados := 0
+		for n in alrededor:
+			if colocados >= 4:
+				break
+			if ocupados.has(n):
+				continue
+			var h := _hash_celda(n)
+			var tipo := "antorcha" if colocados % 2 == 0 else "estandarte"
+			if not _hay_hueco_prop(tipo, cuenta):
+				tipo = "farol" if tipo == "antorcha" else "maceta"
+			if not _hay_hueco_prop(tipo, cuenta):
+				continue
+			_pintar_prop(n, tipo, h, ocupados, cuenta, por_sector)
+			colocados += 1
 	# 2) Plazas y calles de pavimento: una celda de cada PROP_CADA, con topes.
 	for y in Mapas.ALTO:
 		for x in Mapas.ANCHO:
 			var c := Vector2i(x, y)
-			if ocupados.has(c) or _edificio_de.has(c):
+			if ocupados.has(c) or _edificio_de.has(c) or _estatua_de.has(c):
 				continue
 			if (c - Mapas.JUGADOR_INICIO).length_squared() < 9:
 				continue  # deja despejada la plaza donde aparece el jugador
@@ -2183,25 +2869,25 @@ func _asegurar_props() -> void:
 				continue
 			var tipo := ""
 			match (h >> 5) % 24:
-				0, 1:
+				0, 1, 2:
 					tipo = "antorcha"
-				2, 3:
+				3, 4, 5:
 					tipo = "estandarte"
-				4, 5:
+				6, 7:
 					tipo = "maceta"
-				6, 7, 8:
+				8, 9, 10:
 					tipo = "barril"
-				9, 10:
+				11, 12:
 					tipo = "cajon"
-				11:
+				13:
 					tipo = "valla"
-				12, 13:
-					tipo = "banco"
 				14, 15:
+					tipo = "banco"
+				16, 17:
 					tipo = "puesto"
-				16:
+				18:
 					tipo = "farol"
-				17:
+				19:
 					tipo = "estatua"
 				_:
 					tipo = ""
@@ -3099,6 +3785,8 @@ func _color_terreno(c: Vector2i) -> Color:
 			return Color(0.30, 0.36, 0.22)  # verde oscuro-marrón
 		"Pavimento", "Pavimento de ciudad", "Ciudad":  # "V"
 			return Color(0.70, 0.70, 0.73)  # gris claro
+		"Estatua":  # "S": fuente monumental, hito de la plaza
+			return Color(0.35, 0.76, 0.8)  # turquesa de fuente
 		"Playa":
 			return Color(0.93, 0.86, 0.62)  # arena clara
 		"Puente":

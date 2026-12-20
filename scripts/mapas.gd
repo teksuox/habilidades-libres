@@ -23,8 +23,13 @@ extends RefCounted
 ##   - Plaza de los Maestros (NO): 7x7 exacta centrada en (30,23), libre de
 ##     obstáculos; el jugador aparece en (30,25) y npcs.gd reparte el roster
 ##     de maestros alrededor de ese centro.
-##   - Plaza Mayor (centro): 13x13 centrada en (40,30), con fuente de agua 3x3
-##     en el cruce, cuatro árboles y parterres de flores.
+##   - Plaza Mayor (centro): 13x13 centrada en (40,30) = x 34..46, y 24..36.
+##     Pedacito de ciudad inspirado en la captura de Astrub: fuente-estatua
+##     monumental "S" 2x2 en el centro exacto del cruce, dentro de una pila de
+##     agua 4x4 "A"; casa "C" 3x3 en la esquina NE con acera; canal "A" en el
+##     borde oeste; árboles "B", setos "H" y manchas de flores "F" en las
+##     esquinas; caminos "T" que empalman con las cuatro avenidas.
+##     Detalle completo en el bloque "PLAZA MAYOR" bajo MAPA_PRINCIPAL.
 ##   - Mercado Mayor (SE): plaza de 15x12 (x 45..59, y 34..45) con doce puestos
 ##     2x2, dos cobertizos y pasillos de 1-2 celdas.
 ##   - Barrio administrativo (NO): manzanas densas junto a la Plaza de los
@@ -55,7 +60,8 @@ extends RefCounted
 ##   "D" arena/desierto "N" nieve          "P" pantano
 ##   "V" pavimento de ciudad
 ##   "L" playa (transitable)   "U" puente (transitable)
-## Solo A, R, B, H, C y K bloquean el paso.
+##   "S" estatua (bloquea): fuente-estatua monumental de la Plaza Mayor.
+## Solo A, R, B, H, C, K y S bloquean el paso.
 
 const ANCHO := 81
 const ALTO := 61
@@ -76,6 +82,7 @@ const TERRENOS := {
 	"L": {"nombre": "Playa", "bloquea": false},
 	"U": {"nombre": "Puente", "bloquea": false},
 	"K": {"nombre": "Acantilado", "bloquea": true},
+	"S": {"nombre": "Estatua", "bloquea": true},
 }
 
 ## Isla completa. Se genera de forma determinista y se incrusta como texto para
@@ -105,19 +112,19 @@ const MAPA_PRINCIPAL := [
 	"AALL..AAAB..F.RVVVVVVVVVVVVVVVVVVVHHVVVVVVVVVVVVVVVVVVVVVVVVAAVVVRDDDRDADDDDDLLAA",
 	"AAAAL..AB..F..RVVVVCCCCCCVVVVVVVVVBHVVVVVVVVCCCCCCVVVVCCCCCVAAVVVRDDDDDDDDDDLAAAA",
 	"AAAAAL.B..F...RVVVVCCCCCCVVVVVVVVVFHVVVVVVVVCCCCCCVVVVCCCCCVAAVVVRDDDDRDBDDLAAAAA",
-	"AAAAAAL..F....RVVVVCCCCCCVVVVVVVVVFVVVVVVVVVVVFCCCVVVVCCCCCVAAVVVRDDDDDDDFKAAAAAA",
-	"AAAAAAALF.....RVVVVCCCCCCVVVVVVVVVVBVVVVVVVVVBVCCCVVVVCCCCCVAAVVVRDBDDFRDLAAAAAAA",
-	"AAAAAAAL......RVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVAAVVVRDCCDDDDLAAAAAAA",
-	"AAAAAAAL......RVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVAAVVVRDCCDDDUUUUUAAAA",
-	"AAAAAAL.......VVVVVVVVVVVVVVVVVVVVVVVVVFVFVVVVVVVVVVVVVVVVVVUUVVVVDDDDDBDDLAAAAAA",
-	"AAAATTTTTTTTTTVVVVVVVVVVVVVVVVVVVVVVVVVAAAVVVVVVVVVVVVVVVVVVUUVVVVTTTTTTTTTTAAAAA",
-	"AAALPPATTTTTTTVVVVVVVVVVVVVVVVVVVVVVVVVAAAVVVVVVVVVVVVVVVVVVUUVVVVTTTTTTTTTTTLAAA",
-	"AAALTTTTTTTTTTVVVVVVVVVVVVVVVVVVVVVVVVVAAAVVVVVVVVVVVVVVVVVVUUVVVVTTTTTTTTTTTLAAA",
-	"AAAKPPPPPAPPTPVVVVVVVVVVVVVVVVVVVVVVVVVFVFVVVVVVVVVVVVVVVVVVUUVVVVNNNNNBNNNNNNLKA",
-	"AAABAPFPPPPHTPRVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVAAVVVRNCCNBNNNNRNNNLA",
-	"AAAALPPBPPHPUPRVVVVVVVVVVVVVHHHHFFVVVVVVVVVVVVVVVVVVVVVVVVVVUUVVVRNCCBNNNNNNNNUUU",
-	"AAAAALPAPHPPTPRVVVVCCVCCCVVVHBFFFFVBVVVVVVVVVVVCCVVCCVVCCCCCUUVVVRNNBNNNNNNNRNLAA",
-	"AAAAALPPHPPPTPRVVVVCCVCCCVVVFFFAAFFVVVVVVVVVVVVCCVVCCVVCCCCCAAVVVRNBRNNNNNNNNLAAA",
+	"AAAAAAL..F....RVVVVCCCCCCVVVVVVVVVBHFVTTTTTVFVVCCCVVVVCCCCCVAAVVVRDDDDDDDFKAAAAAA",
+	"AAAAAAALF.....RVVVVCCCCCCVVVVVVVVVHFVVTTTTTCCCVCCCVVVVCCCCCVAAVVVRDBDDFRDLAAAAAAA",
+	"AAAAAAAL......RVVVVVVVVVVVVVVVVVVVFVVVTTTTTCCCVVVVVVVVVVVVVVAAVVVRDCCDDDDLAAAAAAA",
+	"AAAAAAAL......RVVVVVVVVVVVVVVVVVVVVVVVTTTTTCCCVVVVVVVVVVVVVVAAVVVRDCCDDDUUUUUAAAA",
+	"AAAAAAL.......VVVVVVVVVVVVVVVVVVVVTTTTVVVVVVTTTVVVVVVVVVVVVVUUVVVVDDDDDBDDLAAAAAA",
+	"AAAATTTTTTTTTTVVVVVVVVVVVVVVVVVVVVTTTTVAAAAVTTTVVVVVVVVVVVVVUUVVVVTTTTTTTTTTAAAAA",
+	"AAALPPATTTTTTTVVVVVVVVVVVVVVVVVVVVTTTTVASSAVTTTVVVVVVVVVVVVVUUVVVVTTTTTTTTTTTLAAA",
+	"AAALTTTTTTTTTTVVVVVVVVVVVVVVVVVVVVTTTTVASSAVTTTVVVVVVVVVVVVVUUVVVVTTTTTTTTTTTLAAA",
+	"AAAKPPPPPAPPTPVVVVVVVVVVVVVVVVVVVVTTTTVAAAAVTTTVVVVVVVVVVVVVUUVVVVNNNNNBNNNNNNLKA",
+	"AAABAPFPPPPHTPRVVVVVVVVVVVVVVVVVVVAAFVVFVVVVVVVVVVVVVVVVVVVVAAVVVRNCCNBNNNNRNNNLA",
+	"AAAALPPBPPHPUPRVVVVVVVVVVVVVHHHHFFAAVFTTTTTVVFVVVVVVVVVVVVVVUUVVVRNCCBNNNNNNNNUUU",
+	"AAAAALPAPHPPTPRVVVVCCVCCCVVVHBFFFFAAVVTTTTTVVFHCCVVCCVVCCCCCUUVVVRNNBNNNNNNNRNLAA",
+	"AAAAALPPHPPPTPRVVVVCCVCCCVVVFFFAAFAAFVTTTTTVVHBCCVVCCVVCCCCCAAVVVRNBRNNNNNNNNLAAA",
 	"AAAAALPHAPABFPRVVVVCCVCCCVVVHFFAAFFHVVVVVVVHFVVVVVVVVVVVVVVVAAVVVRNNNNNNNNNNKAAAA",
 	"AAAAAKHAAAPPPPRVVVVVVVVVVVVVHBFFFFBHVVVVVVVHBVVCCVVCCVVCCVVVAAVVVRNNNRNNNNNLAAAAA",
 	"AAAABHBAAAPPPPRVVVVVVVVVVVVVHHHHFFHHVVVVVVVHHVVCCVVCCVVCCVVVAAVVVRNNNNNNNNNLAAAAA",
@@ -143,6 +150,55 @@ const MAPA_PRINCIPAL := [
 	"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 	"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 ]
+
+## =====================================================================
+## PLAZA MAYOR: pedacito de ciudad en 13x13 celdas, centrado en (40,30)
+## =====================================================================
+## Ocupa x 34..46 e y 24..36, justo donde se cruzan las avenidas en cruz de
+## la capital (norte/sur x 38..42, oeste/este y 28..32). Se compone como la
+## captura de referencia de Astrub: una casa de tejado azul a un lado, una
+## fuente-estatua monumental en medio, agua y vegetación en las esquinas.
+##
+## Rejilla local (u = x - 34, v = y - 24), 13x13:
+##
+##        u:  0  1  2  3  4  5  6  7  8  9 10 11 12
+##   v0  y24: B  H  F  V  T  T  T  T  T  V  F  V  V
+##   v1  y25: H  F  V  V  T  T  T  T  T  V  C  C  C
+##   v2  y26: F  V  V  V  T  T  T  T  T  V  C  C  C
+##   v3  y27: V  V  V  V  T  T  T  T  T  V  C  C  C
+##   v4  y28: T  T  T  T  V  V  V  V  V  V  T  T  T
+##   v5  y29: T  T  T  T  V  A  A  A  A  V  T  T  T
+##   v6  y30: T  T  T  T  V  A  S  S  A  V  T  T  T
+##   v7  y31: T  T  T  T  V  A  S  S  A  V  T  T  T
+##   v8  y32: T  T  T  T  V  A  A  A  A  V  T  T  T
+##   v9  y33: A  A  F  V  V  F  V  V  V  V  V  V  V
+##   v10 y34: A  A  V  F  T  T  T  T  T  V  V  F  V
+##   v11 y35: A  A  V  V  T  T  T  T  T  V  V  F  H
+##   v12 y36: A  A  F  V  T  T  T  T  T  V  V  H  B
+##
+## Piezas:
+##   - Fuente-estatua "S": 2x2 en (40,30) (41,30) (40,31) (41,31), o sea el
+##     bloque u6..7 / v6..7. Un 2x2 no puede centrarse en una sola celda
+##     (13x13 tiene centro de celda en (40,30)); se centra en el cruce de
+##     (40,30) con (41,31) y la pila lo rodea de forma simétrica.
+##   - Pila de agua "A": anillo 4x4 en u5..8 / v5..8 = x 39..42, y 29..32
+##     (la estatua ocupa su centro exacto) con un anillo de pavimento "V"
+##     alrededor (v4, v9, u4 y u9) para rodearla.
+##   - Casa "C": 3x3 en u9..11 / v1..3 = x 43..45, y 25..27, pegada al lado
+##     norte de la plaza pero exenta: acera "V" al norte (v0) y callejón de
+##     1 celda al este (u12), para no fundirse con la manzana vecina.
+##   - Canal "A": 2x4 en u0..1 / v9..12 = x 34..35, y 33..36, con orilla de
+##     flores "F" (u2), como el río de la captura.
+##   - Jardines de esquina: NO con árbol "B" en (34,24), setos "H" en
+##     (35,24) y (34,25) y flores; SE con árbol "B" en (46,36), setos en
+##     (45,36) y (46,35) y flores. Manchas de flores "F" sueltas entre las
+##     losas en (36,33) y (39,33).
+##   - Caminos "T": brazos de 3-5 celdas que empalman con las cuatro
+##     avenidas (norte 5x4, sur 5x3, oeste 3x5, este 3x5).
+##
+## Límites respetados: la Plaza de los Maestros (x 27..33, y 20..26), su
+## centro (30,23) y el inicio del jugador (30,25) quedan fuera del recuadro
+## (x < 34) y siguen libres. Ningún spawn de ENEMIGOS_INICIO cae dentro.
 
 ## El jugador aparece en la Plaza de los Maestros de la capital, en (30,25),
 ## dentro del cuadro 7x7 centrado en (30,23). La plaza está libre de obstáculos
