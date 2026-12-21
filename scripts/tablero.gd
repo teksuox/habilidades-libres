@@ -701,6 +701,8 @@ func _draw() -> void:
 	_dibujar_suelo_pendiente(lx, ly, origen, vista)
 	# El caché no puede mecerse: encima se repinta el viento cerca del jugador.
 	_dibujar_hierba_animada(lx, ly, origen)
+	# Brillos de agua que se desplazan: solo con la cámara y celdas grandes.
+	_dibujar_agua_animada(lx, ly, origen, vista)
 	# Los resaltados cambian con el ratón: nunca forman parte del caché.
 	_dibujar_resaltados_visibles(lx, ly, origen)
 
@@ -1014,15 +1016,9 @@ func _dibujar_suelo(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
 		draw_colored_polygon(_rombo_inset(c, lx, ly, origen, 1.01), _color_base_suelo(tipo, c))
 	match tipo:
 		"agua":
-			if _atlas_rogue:
-				# Dos celdas de agua del atlas para un pequeño oleaje continuo.
-				var columna := int(_tiempo * 3.0) % 2
-				_textura_rombo(
-					_atlas_rogue, c, lx, ly, origen,
-					Rect2(columna * PASO_ATLAS, 0, 16, 16), Color(1, 1, 1, 0.9)
-				)
-			else:
-				_detalle_agua(c, lx, ly, origen)
+			# Lámina propia (color por celda, oleaje y espuma): no usa el atlas
+			# para no quedar congelada al hornearse en el caché por sectores.
+			_dibujar_agua(c, lx, ly, origen)
 		"tierra":
 			if _atlas_rogue:
 				_textura_rombo(_atlas_rogue, c, lx, ly, origen, Rect2(6 * PASO_ATLAS, 1 * PASO_ATLAS, 16, 16))
@@ -1104,7 +1100,10 @@ func _sombra_edificios_vecinos(c: Vector2i, lx: float, ly: float, origen: Vector
 ## ¿El terreno se pinta con una textura opaca que cubre el rombo entero?
 func _terreno_texturizado(tipo: String) -> bool:
 	match tipo:
-		"agua", "tierra":
+		"agua":
+			# _dibujar_agua pinta el rombo entero (lámina, oleaje y espuma).
+			return true
+		"tierra":
 			return _atlas_rogue != null
 		"flores":
 			return _tex_flores != null
@@ -1320,21 +1319,143 @@ func _motas(
 		draw_circle(_punto_rombo(c, frac, lx, ly, origen), maxf(1.0, tam), color)
 
 
-## Olas del agua cuando no hay atlas.
-func _detalle_agua(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
+# --- Agua ---
+# Lámina azul-turquesa: el tono sale del hash de la celda (el mar nunca repite
+# el mismo patrón) y se aclara hacia la orilla para insinuar profundidad. La
+# espuma y el oleaje estático se hornean en el caché por sectores; los brillos
+# que se desplazan se repintan encima solo con la cámara activa (ver
+# _dibujar_agua_animada).
+const AGUA_TONOS := [
+	Color(0.10, 0.32, 0.42),
+	Color(0.12, 0.36, 0.46),
+	Color(0.15, 0.40, 0.49),
+	Color(0.18, 0.44, 0.51),
+]
+const AGUA_ORILLA := Color(0.34, 0.66, 0.64)
+const AGUA_ESPUMA := Color(0.86, 0.97, 0.96)
+const AGUA_BRILLO := Color(0.82, 0.97, 1.0)
+# Con celdas menores que esto el oleaje fino no se distingue y solo gastaría
+# comandos de dibujo: se omite (la espuma de orilla sí se mantiene).
+const AGUA_FINO_MIN := 24.0
+# Tope de brillos animados por frame en la vista de cámara.
+const AGUA_ANIM_MAX := 80
+
+
+## ¿Hay tierra firme en la celda? Fuera del mapa cuenta como agua: el mar
+## continúa más allá del borde y no debe rodearse de espuma.
+func _es_tierra(c: Vector2i) -> bool:
+	if not _en_tablero(c):
+		return false
+	return str(Mapas.tipo_en(c)["nombre"]) != "Agua"
+
+
+## Agua del mapa: rombo azul-turquesa con variación determinista por celda,
+## oleaje suave y espuma en los bordes que tocan tierra (según Mapas.tipo_en de
+## las celdas vecinas). Es estática a propósito para poder hornearse en el caché
+## por sectores; la animación se dibuja encima en _dibujar_agua_animada.
+func _dibujar_agua(c: Vector2i, lx: float, ly: float, origen: Vector2) -> void:
+	var h := _hash_celda(c)
+	# Una sola consulta del terreno vecino por lado: alimenta el tono de
+	# profundidad y la espuma. Sin arreglos: esto corre por cada celda de mar.
+	var t_norte := _es_tierra(c + Vector2i.UP)
+	var t_este := _es_tierra(c + Vector2i.RIGHT)
+	var t_sur := _es_tierra(c + Vector2i.DOWN)
+	var t_oeste := _es_tierra(c + Vector2i.LEFT)
+	var orilla := int(t_norte) + int(t_este) + int(t_sur) + int(t_oeste)
+	# Lámina: tono de la paleta, más clara junto a la orilla (menos profundidad).
+	var tono: Color = AGUA_TONOS[h % AGUA_TONOS.size()]
+	tono = tono.lerp(AGUA_ORILLA, float(orilla) * 0.14)
+	draw_colored_polygon(_rombo_inset(c, lx, ly, origen, 1.01), tono)
+	# Mancha de fondo algo más oscura en algunas celdas: rompe la uniformidad
+	# del mar sin añadir ruido.
+	if h % 7 == 0:
+		# Dos rombos concéntricos de alfa bajo: un remanso más profundo con el
+		# borde difuminado, sin dibujar un contorno duro.
+		draw_colored_polygon(
+			_rombo_inset(c, lx, ly, origen, 0.55), Color(0.02, 0.10, 0.14, 0.07)
+		)
+		draw_colored_polygon(
+			_rombo_inset(c, lx, ly, origen, 0.32), Color(0.02, 0.10, 0.14, 0.06)
+		)
+	if lx >= AGUA_FINO_MIN:
+		# Oleaje estático: una línea horizontal corta por celda, en sitio distinto.
+		var p := _punto_rombo(c, _punto_celda(c, 29), lx, ly, origen)
+		var largo := lx * (0.08 + float(h % 5) * 0.018)
+		var vaiven := sin(float(h % 628) / 100.0) * ly * 0.05
+		draw_line(
+			p + Vector2(-largo + vaiven, 0), p + Vector2(largo + vaiven, 0),
+			Color(AGUA_BRILLO, 0.14), maxf(1.0, ly * 0.03)
+		)
+	# Espuma de orilla: un trazo nítido en el borde que comparte con la tierra y
+	# otro difuso hacia el interior, para que el contacto no sea un filo duro.
+	# Se dibuja en cualquier zoom: a escala pequeña sigue siendo la pista de
+	# costa más útil y cuesta una línea por lado con tierra.
+	var r := _rombo(c, lx, ly, origen)
 	var centro := _centro_celda(c, lx, ly, origen)
-	var vaiven := sin(_tiempo * 2.0 + float(_hash_celda(c) % 17)) * ly * 0.06
-	var ancho := maxf(1.0, ly * 0.04)
+	var ancho := maxf(1.0, ly * 0.045)
+	if t_norte:
+		_espuma_agua(r[0], r[1], centro, ancho)
+	if t_este:
+		_espuma_agua(r[1], r[2], centro, ancho)
+	if t_sur:
+		_espuma_agua(r[2], r[3], centro, ancho)
+	if t_oeste:
+		_espuma_agua(r[3], r[0], centro, ancho)
+
+
+## Espuma en el borde de una celda de agua: filo claro pegado a la orilla y una
+## segunda línea tenue hacia el interior.
+func _espuma_agua(a: Vector2, b: Vector2, centro: Vector2, ancho: float) -> void:
 	draw_line(
-		centro + Vector2(-lx * 0.25, vaiven),
-		centro + Vector2(lx * 0.05, vaiven),
-		Color(0.5, 0.7, 0.9, 0.5), ancho
+		a.lerp(centro, 0.06), b.lerp(centro, 0.06),
+		Color(AGUA_ESPUMA, 0.42), ancho
 	)
 	draw_line(
-		centro + Vector2(-lx * 0.05, ly * 0.18),
-		centro + Vector2(lx * 0.25, ly * 0.18),
-		Color(0.5, 0.7, 0.9, 0.35), ancho
+		a.lerp(centro, 0.18), b.lerp(centro, 0.18),
+		Color(AGUA_ESPUMA, 0.14), ancho * 0.7
 	)
+
+
+## Brillos de agua que se desplazan sobre el caché. Se limita a la vista de
+## cámara con celdas grandes: en el mapa completo el detalle no se aprecia y no
+## se gasta trabajo por frame. Coste acotado (AGUA_ANIM_MAX líneas) y sin
+## asignaciones por celda descartada.
+func _dibujar_agua_animada(lx: float, ly: float, origen: Vector2, vista: Rect2i) -> void:
+	if zoom_forzado > 0.0 or lx < AGUA_FINO_MIN or vista.size.x <= 0 or vista.size.y <= 0:
+		return
+	var puestos := 0
+	for y in range(vista.position.y, vista.end.y):
+		for x in range(vista.position.x, vista.end.x):
+			var c := Vector2i(x, y)
+			if not _en_tablero(c) or str(Mapas.tipo_en(c)["nombre"]) != "Agua":
+				continue
+			var h := _hash_celda(c)
+			# Módulo impar: reparte los brillos sin bandas regulares.
+			if h % 7 != 0:
+				continue
+			var centro := _centro_celda(c, lx, ly, origen)
+			var fase := float(h % 628) / 100.0
+			# Deriva lateral lenta y alfa que respira: brillo suave, sin parpadeo.
+			var deriva := sin(_tiempo * 1.1 + fase) * lx * 0.12
+			var brillo := 0.08 + 0.08 * (0.5 + 0.5 * sin(_tiempo * 1.7 + fase * 1.3))
+			var largo := lx * 0.09
+			var altura := -ly * (0.05 + float(h % 3) * 0.08)
+			draw_line(
+				centro + Vector2(-largo + deriva, altura),
+				centro + Vector2(largo + deriva, altura),
+				Color(AGUA_BRILLO, brillo), maxf(1.0, ly * 0.035)
+			)
+			# Oleaje fino debajo, desfasado: la lámina parece moverse, no solo
+			# brillar.
+			var deriva_ola := sin(_tiempo * 0.8 + fase + 1.7) * lx * 0.16
+			draw_line(
+				centro + Vector2(-largo * 1.5 - deriva_ola, altura + ly * 0.12),
+				centro + Vector2(largo * 0.5 - deriva_ola, altura + ly * 0.12),
+				Color(AGUA_BRILLO, brillo * 0.45), maxf(1.0, ly * 0.025)
+			)
+			puestos += 1
+			if puestos >= AGUA_ANIM_MAX:
+				return
 
 
 ## Arena clara (playa) o arena de desierto, con motas de conchas y sombras.
